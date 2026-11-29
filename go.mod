@@ -9,7 +9,7 @@ require (
 	cloud.google.com/go/auth/oauth2adapt v0.3.1
 	github.com/anthropics/anthropic-sdk-go v1.84.0
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/openai/openai-go/v3 v3.104.0
+	github.com/openai/openai-go/v3 v3.108.0
 	google.golang.org/genai v1.79.1
 )
 

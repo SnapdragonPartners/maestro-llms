@@ -55,10 +55,16 @@ capacity of a `MaxConcurrency: 2` bucket.
    lib/pq's canceled statement and a server `statement_timeout`, which only
    the message text tells apart, so a lib/pq user's timed-out attempt still
    ends the wait.
-2. **Unknown wins over Transient.** A failed COMMIT stays `core.Unknown`,
-   even when `OpTimeout` caused it, and ends the wait as before.
-   `core.IsTransient` is false for any error that is also Unknown,
-   whichever marker is outermost.
+2. **COMMIT is sent only on a live attempt context, and a sent COMMIT
+   that fails is Unknown.** When the body succeeds but the attempt's
+   context has already ended, `inTx` doesn't call `Commit`: the deferred
+   rollback runs, so nothing committed. That is Transient when the
+   attempt's own timer ended it, and an unmarked error, reported by
+   `core.Wait` as the ended wait, when the caller's context did. A
+   COMMIT that is sent and fails stays `core.Unknown`, even when
+   `OpTimeout` fired during it, and ends the wait as before. Unknown wins
+   over Transient: `core.IsTransient` is false for any error that is also
+   Unknown, whichever marker is outermost.
 3. **`core.Wait` waits out a transient attempt like a "doesn't fit yet"
    result**: it backs off on the same jittered schedule and polls again.
    The attempt carries no `RetryAfter` hint. An earlier refusal's hint is
@@ -115,5 +121,6 @@ capacity of a `MaxConcurrency: 2` bucket.
   `TestWaitUnknownWinsOverTransient`, `TestWaitTransientThenWaitEnds`,
   `TestWaitTransientIgnoresStaleHint`;
   `postgres`'s `TestInTxMarksOpTimeoutBeforeCommit`,
-  `TestInTxCallerContextNotTransient` (a fake driver, no database),
+  `TestInTxCallerContextNotTransient`, `TestInTxCallerContextBeforeCommit`
+  (a fake driver, no database),
   `TestAcquireOutlastsTimedOutAttempt`, `TestAcquireEndsAfterTransientInARow`.

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,9 +21,12 @@ import (
 // until the statement's context ends (a stalled round trip) and returning
 // stallErr, or the context's error when that is nil.
 type stallConn struct {
-	err      error
-	stallErr error
-	step     string // "begin" or "set"; anything else fails nothing
+	err         error
+	stallErr    error
+	commitErr   error         // what the driver's COMMIT returns
+	step        string        // "begin" or "set"; anything else fails nothing
+	commitStall time.Duration // how long the driver's COMMIT takes
+	commits     atomic.Int32  // COMMITs the driver received
 }
 
 func (c *stallConn) fail(ctx context.Context) error {
@@ -44,7 +48,7 @@ func (c *stallConn) BeginTx(ctx context.Context, _ driver.TxOptions) (driver.Tx,
 	if c.step == "begin" {
 		return nil, c.fail(ctx)
 	}
-	return fakeTx{}, nil
+	return fakeTx{c}, nil
 }
 
 func (c *stallConn) ExecContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
@@ -54,9 +58,14 @@ func (c *stallConn) ExecContext(ctx context.Context, _ string, _ []driver.NamedV
 	return driver.RowsAffected(0), nil
 }
 
-type fakeTx struct{}
+type fakeTx struct{ c *stallConn }
 
-func (fakeTx) Commit() error   { return nil }
+func (t fakeTx) Commit() error {
+	t.c.commits.Add(1)
+	time.Sleep(t.c.commitStall)
+	return t.c.commitErr
+}
+
 func (fakeTx) Rollback() error { return nil }
 
 type stallConnector struct{ c *stallConn }
@@ -102,6 +111,7 @@ func TestInTxMarksOpTimeoutBeforeCommit(t *testing.T) {
 		fn        func(context.Context, Tx) error
 		conn      *stallConn
 		name      string
+		commits   int32
 		transient bool
 		unknown   bool
 	}{
@@ -111,10 +121,16 @@ func TestInTxMarksOpTimeoutBeforeCommit(t *testing.T) {
 		{name: "server lock_timeout", conn: &stallConn{}, fn: func(context.Context, Tx) error {
 			return sqlStateErr("55P03")
 		}, transient: true},
-		{name: "commit", conn: &stallConn{}, fn: func(ctx context.Context, _ Tx) error {
-			<-ctx.Done() // the body finishes, but only after OpTimeout
+		// The body finishes, but only after OpTimeout: COMMIT is not sent.
+		{name: "timer before commit", conn: &stallConn{}, fn: func(ctx context.Context, _ Tx) error {
+			<-ctx.Done()
 			return nil
-		}, unknown: true},
+		}, transient: true},
+		// A COMMIT that was sent and failed may have committed.
+		{name: "commit fails", conn: &stallConn{commitErr: errors.New("connection reset")}, fn: ok, unknown: true, commits: 1},
+		// Even when the attempt's own timer fired during it: Unknown wins.
+		{name: "commit outlasts the timer", conn: &stallConn{commitStall: 2 * fakeOpTimeout, commitErr: errors.New("ack lost")},
+			fn: ok, unknown: true, commits: 1},
 		{name: "refused at begin", conn: &stallConn{step: "begin", err: errors.New("connection refused")}, fn: ok},
 		{name: "failed query", conn: &stallConn{}, fn: func(context.Context, Tx) error {
 			return sqlStateErr("42P01")
@@ -141,6 +157,9 @@ func TestInTxMarksOpTimeoutBeforeCommit(t *testing.T) {
 			if core.IsTransient(err) != tc.transient || core.IsUnknown(err) != tc.unknown {
 				t.Fatalf("inTx = %v: transient %v, unknown %v; want %v, %v",
 					err, core.IsTransient(err), core.IsUnknown(err), tc.transient, tc.unknown)
+			}
+			if n := tc.conn.commits.Load(); n != tc.commits {
+				t.Fatalf("driver received %d COMMITs, want %d", n, tc.commits)
 			}
 		})
 	}
@@ -173,5 +192,23 @@ func TestInTxCallerContextNotTransient(t *testing.T) {
 				t.Fatalf("inTx = %v, want an unmarked error", err)
 			}
 		})
+	}
+}
+
+// TestInTxCallerContextBeforeCommit: when the caller's context ends while
+// the body runs, COMMIT is not sent and the error is unmarked (nothing
+// committed), so core.Wait reports the ended wait as a refusal.
+func TestInTxCallerContextBeforeCommit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &stallConn{}
+	err := fakeLimiter(t, c).inTx(ctx, func(context.Context, Tx) error {
+		cancel()
+		return nil
+	})
+	if err == nil || core.IsTransient(err) || core.IsUnknown(err) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("inTx = %v, want an unmarked cancellation", err)
+	}
+	if n := c.commits.Load(); n != 0 {
+		t.Fatalf("driver received %d COMMITs after the caller canceled, want 0", n)
 	}
 }

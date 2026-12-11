@@ -1257,9 +1257,11 @@ c := middleware.RecommendedChat(client, middleware.RecommendedConfig{Limiter: li
   `EstimatedUnits.Requests > 1`.
 - **Waiting is polling** with backoff and jitter (no FIFO queue yet), bounded
   by `MaxWait` or ctx. An attempt that runs out of `OpTimeout` before COMMIT
-  admitted nothing, so the wait polls again; three such attempts in a row,
-  a timed-out COMMIT (its outcome is unknown) or any other database error
-  end it (ADR-0054).
+  admitted nothing, so the wait polls again when the driver reports the
+  expiry in a recognized shape (database/sql with pgx does; lib/pq's
+  SQLSTATE 57014 is not recognized and still ends the wait); three such
+  attempts in a row, a failed COMMIT (its outcome is unknown) or any other
+  database error end it (ADR-0054).
 - **A process without database access** (a worker that reaches your service
   only over its API) can hold leases through it
   ([ADR-0052](docs/adr/0052-bucket-detached-leases.md)). Your service exposes

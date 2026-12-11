@@ -47,8 +47,10 @@ type Config struct {
 	// acquire attempt, Adjust, renewal, Release, Ensure, Limits), including
 	// lock waits. EnsureTx and LockLimits run in the caller's transaction,
 	// so the caller bounds them. An acquire attempt that runs out of
-	// OpTimeout before COMMIT admitted nothing, so Acquire polls again
-	// rather than failing, unless three attempts in a row do (ADR-0054).
+	// OpTimeout before COMMIT admitted nothing, so when the driver reports
+	// the expiry in a recognized shape (database/sql and pgx do; lib/pq's
+	// SQLSTATE 57014 is not recognized), Acquire polls again rather than
+	// failing, unless three attempts in a row time out (ADR-0054).
 	OpTimeout time.Duration
 	// MaxWait bounds how long Acquire blocks; 0 waits until ctx is done.
 	MaxWait time.Duration
@@ -120,8 +122,9 @@ func micros(d time.Duration) int64 { return d.Microseconds() }
 
 // inTx runs fn in a transaction bounded by OpTimeout, with lock waits
 // bounded the same way. fn's error rolls back; a nil error commits. A
-// failed commit is marked core.Unknown: it may have committed. A failure
-// before COMMIT caused by this attempt's own OpTimeout (the client-side
+// failed commit is marked core.Unknown: it may have committed. COMMIT is
+// not sent once the attempt's context has ended. A failure before COMMIT
+// caused by this attempt's own OpTimeout (the client-side
 // timer, or the server's lock_timeout, which is set to the same budget) is
 // marked core.Transient: the transaction rolled back, so nothing was
 // admitted, and core.Wait polls again (#197). The caller's context ending
@@ -140,6 +143,13 @@ func (l *Limiter) inTx(ctx context.Context, fn func(context.Context, Tx) error) 
 	}
 	if err := fn(opCtx, sqlTx{tx}); err != nil {
 		return preCommit(opCtx, err)
+	}
+	// Once the attempt's context has ended, don't send COMMIT: the deferred
+	// rollback runs instead, so nothing committed and the outcome is known.
+	// The timer can still fire after this check, during Commit; that stays
+	// Unknown below.
+	if err := opCtx.Err(); err != nil {
+		return preCommit(opCtx, fmt.Errorf("bucket: commit not sent: %w", err))
 	}
 	if err := tx.Commit(); err != nil {
 		// The COMMIT may have reached the server and only its

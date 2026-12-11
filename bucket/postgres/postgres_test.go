@@ -584,6 +584,57 @@ func TestMaxWaitBoundsALockWait(t *testing.T) {
 	}
 }
 
+// TestAcquireOutlastsTimedOutAttempt: an attempt that times out on
+// OpTimeout before COMMIT doesn't end the wait; the next poll admits once
+// the stall clears (#197). Here the stall is a held bucket lock.
+func TestAcquireOutlastsTimedOutAttempt(t *testing.T) {
+	op := 300 * time.Millisecond
+	db := openMain(t)
+	l := newLimiter(t, db, Config{OpTimeout: op, MaxWait: 10 * time.Second, PollInterval: 50 * time.Millisecond})
+	name := bucketName(t)
+	ensure(t, l, name, bucket.Limits{MaxConcurrency: 1})
+	unlock := lockBucketRow(t, name)
+	// At most two attempts time out before the lock is released.
+	time.AfterFunc(op+op/2, unlock)
+	start := time.Now()
+	ls, err := l.Acquire(context.Background(), name, 0)
+	if err != nil {
+		t.Fatalf("Acquire after a timed-out attempt: %v", err)
+	}
+	if el := time.Since(start); el < op {
+		t.Fatalf("Acquire returned after %v, before any attempt could time out", el)
+	}
+	if n := liveLeases(t, db, name); n != 1 {
+		t.Fatalf("live leases = %d, want 1", n)
+	}
+	_ = ls.Release(context.Background())
+}
+
+// TestAcquireEndsAfterTransientInARow: when every attempt times out, the
+// wait ends after core.MaxTransient attempts with the backend error, not a
+// refusal and not at MaxWait, and nothing is admitted.
+func TestAcquireEndsAfterTransientInARow(t *testing.T) {
+	op := 200 * time.Millisecond
+	db := openMain(t)
+	l := newLimiter(t, db, Config{OpTimeout: op, MaxWait: time.Minute, PollInterval: 10 * time.Millisecond})
+	name := bucketName(t)
+	ensure(t, l, name, bucket.Limits{MaxConcurrency: 1})
+	unlock := lockBucketRow(t, name)
+	defer unlock()
+	start := time.Now()
+	_, err := l.Acquire(context.Background(), name, 0)
+	var le *bucket.LimitError
+	if err == nil || errors.As(err, &le) || !strings.Contains(err.Error(), "3 attempts in a row failed") {
+		t.Fatalf("Acquire under a lock held throughout = %v, want the backend error after 3 attempts", err)
+	}
+	if el := time.Since(start); el < 3*op || el > 10*op {
+		t.Fatalf("Acquire took %v, want about 3 x OpTimeout (%v)", el, op)
+	}
+	if n := liveLeases(t, db, name); n != 0 {
+		t.Fatalf("live leases = %d, want 0", n)
+	}
+}
+
 // TestOpTimeoutBoundsOperations: Adjust and Release return within about
 // OpTimeout when the rows they need are locked, even on a context with no
 // deadline; a renewal blocked for less than a TTL is transient.

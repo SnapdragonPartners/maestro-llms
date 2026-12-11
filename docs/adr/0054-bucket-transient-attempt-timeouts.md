@@ -1,0 +1,98 @@
+# 0054. `bucket`: a timed-out acquire attempt is transient before COMMIT, unknown at COMMIT
+
+- **Status:** Accepted; amends [ADR-0025](0025-bucket-distributed-limiter.md) and [ADR-0052](0052-bucket-detached-leases.md)
+- **Date:** 2026-12-11
+
+## Context
+
+`core.Wait` polls an admission attempt until it admits, refuses for good,
+or the wait ends (`MaxWait` or the caller's context). Through v1.8.0 it
+also ended on the first attempt that failed for any other reason. With
+`bucket/postgres`, each attempt is its own transaction bounded by
+`OpTimeout` (5s by default), so one stalled round trip failed the whole
+`Acquire`, even with minutes of `MaxWait` left.
+
+buggrit hit this in production (#197). About 8.5 minutes into a wait of
+about 13.75 minutes for a `MaxConcurrency: 2` bucket, one attempt failed
+with `set lock_timeout: timeout: context deadline exceeded` on a round trip
+through the Cloud SQL Auth Proxy. The database was healthy again moments
+later.
+
+ADR-0052 §3 already separates a failed COMMIT, whose outcome is unknown
+(`core.Unknown`), from a failure that rolled back. A retry is safe only in
+the second case: retrying after a COMMIT that did land would hold a second
+slot while the first lease sits orphaned until its TTL, which is half the
+capacity of a `MaxConcurrency: 2` bucket.
+
+## Decision
+
+1. **`inTx` marks an `OpTimeout` expiry before COMMIT as `core.Transient`.**
+   That covers `BEGIN`, `SET LOCAL lock_timeout` and the attempt body. The
+   transaction rolled back, so nothing was admitted. An expiry is
+   recognized without reading driver error shapes: `inTx`'s context is
+   built with `context.WithTimeoutCause` and a private cause that only its
+   own timer sets, so the caller's cancellation or deadline (including
+   `MaxWait`, which arrives through the caller's context) is never
+   transient. The server-side half of the same budget, `lock_timeout`
+   (SQLSTATE `55P03`, which `inTx` sets to `OpTimeout`), is marked too:
+   the lock wait starts after the client timer, so it normally fires
+   second, but when it fires first it is the same stall.
+2. **Unknown wins over Transient.** A failed COMMIT stays `core.Unknown`,
+   even when `OpTimeout` caused it, and ends the wait as before.
+   `core.IsTransient` is false for any error that is also Unknown,
+   whichever marker is outermost.
+3. **`core.Wait` waits out a transient attempt like a "doesn't fit yet"
+   result**: it backs off on the same jittered schedule and polls again,
+   keeping the last `RetryAfter` hint for an ended wait to report.
+4. **`core.MaxTransient` (3) transient attempts in a row end the wait**
+   with the last attempt's error, so a database that keeps timing out still
+   fails within about three `OpTimeout`s and the caller can fall back. Any
+   other outcome (a refusal, an admission) resets the count. `MaxWait` and
+   the caller's context still end the wait as a `*bucket.LimitError`,
+   during a transient attempt or its backoff.
+5. **Every other error still ends the wait at once**: a schema error, a
+   refused connection, a failed query, an unknown key.
+
+## Scope
+
+- **`Adjust`, `Release`, `Ensure` and the detached-lease calls are
+  unchanged.** They run through the same `inTx`, so their errors carry the
+  marker, but nothing reads it outside `core.Wait`: each is still one
+  attempt. `AdjustLease` is deliberately at most once (ADR-0052 §4), and a
+  retried adjust faces the same unknown-outcome question; the production
+  failure was in the acquire wait only.
+- **`bucket/remote` is unchanged.** Its holder-side `try` marks every
+  backend error that isn't a refusal `core.Unknown` (ADR-0052 §3), because
+  the holder can't tell what happened on the serving side, and Unknown
+  wins. So a transient stall on the serving side's database still ends the
+  holder's wait. Fixing that needs `TryAcquireDetached` to report a
+  pre-COMMIT timeout differently (for example as a temporary refusal, which
+  the holder already retries, with its own bound on retries in a row). That
+  changes the serving side's contract and is left for a separate issue.
+- **`bucket/memory`** never returns a backend error, so nothing changes.
+- **No API change.** `core` is internal; the marker is unexported.
+
+## Consequences
+
+- An `Acquire` on `bucket/postgres` survives up to two timed-out attempts
+  in a row. A database that times out on every attempt fails the wait
+  after about `3 × OpTimeout` plus backoff instead of one `OpTimeout`.
+- An error returned after three transient attempts reads `bucket: N
+  attempts in a row failed: <last error>`, and still unwraps to the
+  driver's error.
+- A long-held bucket row lock (for example an admin transaction holding
+  `LockLimits`) now costs a waiting `Acquire` three `OpTimeout`s, not one,
+  before it fails.
+
+## References
+
+- #197; ADR-0025 (the Postgres limiter and `OpTimeout`); ADR-0052 §3 (an
+  unknown outcome is never a refusal).
+- `bucket/internal/core` (`Transient`, `IsTransient`, `MaxTransient`,
+  `countTransient`, `Wait`); `bucket/postgres` (`inTx`, `preCommit`,
+  `isLockTimeout`); README "Shared limits" notes.
+- Tests: `core`'s `TestWaitRetriesTransient`, `TestWaitTransientInARow`,
+  `TestWaitUnknownWinsOverTransient`, `TestWaitTransientThenWaitEnds`;
+  `postgres`'s `TestInTxMarksOpTimeoutBeforeCommit`,
+  `TestInTxCallerContextNotTransient` (a fake driver, no database),
+  `TestAcquireOutlastsTimedOutAttempt`, `TestAcquireEndsAfterTransientInARow`.

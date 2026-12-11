@@ -45,7 +45,9 @@ type Config struct {
 	// OpTimeout bounds every operation the limiter runs on its own (each
 	// acquire attempt, Adjust, renewal, Release, Ensure, Limits), including
 	// lock waits. EnsureTx and LockLimits run in the caller's transaction,
-	// so the caller bounds them.
+	// so the caller bounds them. An acquire attempt that runs out of
+	// OpTimeout before COMMIT admitted nothing, so Acquire polls again
+	// rather than failing, unless three attempts in a row do (ADR-0054).
 	OpTimeout time.Duration
 	// MaxWait bounds how long Acquire blocks; 0 waits until ctx is done.
 	MaxWait time.Duration
@@ -117,31 +119,53 @@ func micros(d time.Duration) int64 { return d.Microseconds() }
 
 // inTx runs fn in a transaction bounded by OpTimeout, with lock waits
 // bounded the same way. fn's error rolls back; a nil error commits. A
-// failed commit is marked core.Unknown: it may have committed.
+// failed commit is marked core.Unknown: it may have committed. A failure
+// before COMMIT caused by this attempt's own OpTimeout (the client-side
+// timer, or the server's lock_timeout, which is set to the same budget) is
+// marked core.Transient: the transaction rolled back, so nothing was
+// admitted, and core.Wait polls again (#197). The caller's context ending
+// is never transient.
 func (l *Limiter) inTx(ctx context.Context, fn func(context.Context, Tx) error) error {
-	opCtx, cancel := context.WithTimeout(ctx, l.cfg.OpTimeout)
+	opCtx, cancel := context.WithTimeoutCause(ctx, l.cfg.OpTimeout, errOpTimeout)
 	defer cancel()
 	tx, err := l.db.BeginTx(opCtx, nil)
 	if err != nil {
-		return fmt.Errorf("bucket: begin: %w", err)
+		return preCommit(opCtx, fmt.Errorf("bucket: begin: %w", err))
 	}
 	defer func() { _ = tx.Rollback() }()
 	// SET LOCAL takes no bind parameters; the value is an integer we format.
 	if _, err := tx.ExecContext(opCtx, fmt.Sprintf("SET LOCAL lock_timeout = %d", l.cfg.OpTimeout.Milliseconds())); err != nil {
-		return fmt.Errorf("bucket: set lock_timeout: %w", err)
+		return preCommit(opCtx, fmt.Errorf("bucket: set lock_timeout: %w", err))
 	}
 	if err := fn(opCtx, sqlTx{tx}); err != nil {
-		return err
+		return preCommit(opCtx, err)
 	}
 	if err := tx.Commit(); err != nil {
 		// The COMMIT may have reached the server and only its
-		// acknowledgement been lost, so the outcome is unknown.
+		// acknowledgement been lost, so the outcome is unknown, even when
+		// OpTimeout caused it: Unknown wins over Transient.
 		return core.Unknown(fmt.Errorf("bucket: commit: %w", err))
 	}
 	return nil
 }
 
-// row is a locked bucket row.
+// errOpTimeout is the cause inTx's context records when OpTimeout, and not
+// the caller's context, ended it.
+var errOpTimeout = errors.New("bucket: OpTimeout expired")
+
+// preCommit marks err core.Transient when it ended an attempt before COMMIT
+// because of the attempt's own OpTimeout: opCtx's timer fired (its cause is
+// errOpTimeout, which a caller's cancellation or deadline never sets), or
+// the server's lock_timeout (SQLSTATE 55P03), which inTx sets to OpTimeout,
+// fired first. The match reads no driver error shape beyond SQLState.
+func preCommit(opCtx context.Context, err error) error {
+	if errors.Is(context.Cause(opCtx), errOpTimeout) || isLockTimeout(err) {
+		return core.Transient(err)
+	}
+	return err
+}
+
+// row is a locked bucket row.// row is a locked bucket row.
 type row struct {
 	lastRefill time.Time
 	limits     bucket.Limits

@@ -1,6 +1,6 @@
 # 0052. `bucket`: leases held by ID from another process (detached leases, `bucket/remote`)
 
-- **Status:** Accepted; amends [ADR-0025](0025-bucket-distributed-limiter.md)
+- **Status:** Accepted; amends [ADR-0025](0025-bucket-distributed-limiter.md); amended by [ADR-0054](0054-bucket-transient-attempt-timeouts.md) (§3: a pre-COMMIT `OpTimeout` expiry is `core.Transient`, polled again; Unknown wins)
 - **Date:** 2026-11-22
 
 ## Context

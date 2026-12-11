@@ -301,3 +301,53 @@ func TestWaitTransientThenWaitEnds(t *testing.T) {
 		t.Fatalf("ctx canceled during transient attempts: %v after %d calls", err, calls)
 	}
 }
+
+// A transient attempt carries no RetryAfter hint: an earlier refusal's short
+// hint doesn't cap the backoff after it (it is stale), but an ended wait
+// still reports the last hint.
+func TestWaitTransientIgnoresStaleHint(t *testing.T) {
+	var transientDone time.Time
+	var gap time.Duration
+	calls := 0
+	_, err := Wait(context.Background(), "k", Waiter{Initial: 100 * time.Millisecond, Max: 100 * time.Millisecond},
+		func(context.Context) (Result, error) {
+			calls++
+			switch calls {
+			case 1:
+				return Result{RetryAfter: time.Millisecond}, nil
+			case 2:
+				transientDone = time.Now()
+				return Result{}, Transient(context.DeadlineExceeded)
+			default:
+				gap = time.Since(transientDone)
+				return Result{Lease: fakeLease{}}, nil
+			}
+		})
+	if err != nil || calls != 3 {
+		t.Fatalf("Wait = %v after %d calls", err, calls)
+	}
+	if gap < 50*time.Millisecond { // jitter(100ms) is at least 50ms
+		t.Fatalf("backoff after a transient attempt was %v: capped by the stale 1ms hint", gap)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls = 0
+	_, err = Wait(ctx, "k", Waiter{Initial: time.Millisecond, Max: time.Millisecond},
+		func(ctx context.Context) (Result, error) {
+			calls++
+			switch calls {
+			case 1:
+				return Result{RetryAfter: time.Hour}, nil
+			case 2:
+				return Result{}, Transient(context.DeadlineExceeded)
+			default:
+				cancel()
+				return Result{}, ctx.Err()
+			}
+		})
+	var le *bucket.LimitError
+	if !errors.As(err, &le) || le.RetryAfter != time.Hour {
+		t.Fatalf("ended wait after a transient attempt = %#v, want the last hint (1h)", err)
+	}
+}

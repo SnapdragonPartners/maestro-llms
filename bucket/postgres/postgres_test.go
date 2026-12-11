@@ -586,7 +586,9 @@ func TestMaxWaitBoundsALockWait(t *testing.T) {
 
 // TestAcquireOutlastsTimedOutAttempt: an attempt that times out on
 // OpTimeout before COMMIT doesn't end the wait; the next poll admits once
-// the stall clears (#197). Here the stall is a held bucket lock.
+// the stall clears (#197). Here the stall is a held bucket lock, released
+// only once a second attempt is seen waiting on it, so the first attempt
+// has certainly timed out.
 func TestAcquireOutlastsTimedOutAttempt(t *testing.T) {
 	op := 300 * time.Millisecond
 	db := openMain(t)
@@ -594,20 +596,57 @@ func TestAcquireOutlastsTimedOutAttempt(t *testing.T) {
 	name := bucketName(t)
 	ensure(t, l, name, bucket.Limits{MaxConcurrency: 1})
 	unlock := lockBucketRow(t, name)
-	// At most two attempts time out before the lock is released.
-	time.AfterFunc(op+op/2, unlock)
-	start := time.Now()
-	ls, err := l.Acquire(context.Background(), name, 0)
-	if err != nil {
-		t.Fatalf("Acquire after a timed-out attempt: %v", err)
+	defer unlock() // a no-op once committed
+
+	type result struct {
+		lease bucket.Lease
+		err   error
 	}
-	if el := time.Since(start); el < op {
-		t.Fatalf("Acquire returned after %v, before any attempt could time out", el)
+	got := make(chan result, 1)
+	go func() {
+		ls, err := l.Acquire(context.Background(), name, 0)
+		got <- result{ls, err}
+	}()
+
+	// Each attempt's lock wait is a backend waiting on a Lock with its own
+	// query_start; a second distinct one means the first attempt is over.
+	seen := map[time.Time]bool{}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(seen) < 2 {
+		select {
+		case res := <-got:
+			t.Fatalf("Acquire returned before a second attempt waited: %v, %v", res.lease, res.err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("saw %d waiting attempts in 5s, want 2", len(seen))
+		}
+		rows, err := db.Query(`
+SELECT query_start FROM pg_stat_activity
+WHERE datname = current_database() AND wait_event_type = 'Lock'
+  AND query LIKE '%FROM bucket.bucket%FOR UPDATE%'`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var qs time.Time
+			if err := rows.Scan(&qs); err != nil {
+				t.Fatal(err)
+			}
+			seen[qs] = true
+		}
+		_ = rows.Close()
+		time.Sleep(5 * time.Millisecond)
+	}
+	unlock()
+	res := <-got
+	if res.err != nil {
+		t.Fatalf("Acquire after a timed-out attempt: %v", res.err)
 	}
 	if n := liveLeases(t, db, name); n != 1 {
 		t.Fatalf("live leases = %d, want 1", n)
 	}
-	_ = ls.Release(context.Background())
+	_ = res.lease.Release(context.Background())
 }
 
 // TestAcquireEndsAfterTransientInARow: when every attempt times out, the

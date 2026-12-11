@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SnapdragonPartners/maestro-llms/bucket"
 	"github.com/SnapdragonPartners/maestro-llms/bucket/internal/core"
 )
 
@@ -83,9 +84,14 @@ func fakeLimiter(t *testing.T, c *stallConn) *Limiter {
 
 // TestInTxMarksOpTimeoutBeforeCommit: OpTimeout expiring at BEGIN, SET LOCAL
 // lock_timeout or in the attempt body, or the server's lock_timeout, is
-// Transient; the same expiry at COMMIT is Unknown and never Transient.
+// Transient; the same expiry at COMMIT is Unknown and never Transient. A
+// definitive error that comes back after the timer fired stays unmarked.
 func TestInTxMarksOpTimeoutBeforeCommit(t *testing.T) {
 	stallBody := func(ctx context.Context, _ Tx) error { <-ctx.Done(); return ctx.Err() }
+	// afterTimer returns err once OpTimeout has fired: a reply that raced it.
+	afterTimer := func(err error) func(context.Context, Tx) error {
+		return func(ctx context.Context, _ Tx) error { <-ctx.Done(); return err }
+	}
 	ok := func(context.Context, Tx) error { return nil }
 	for _, tc := range []struct {
 		fn        func(context.Context, Tx) error
@@ -108,6 +114,13 @@ func TestInTxMarksOpTimeoutBeforeCommit(t *testing.T) {
 		{name: "failed query", conn: &stallConn{}, fn: func(context.Context, Tx) error {
 			return sqlStateErr("42P01")
 		}},
+		{name: "canceled statement after the timer", conn: &stallConn{}, fn: afterTimer(sqlStateErr("57014")), transient: true},
+		{name: "canceled statement without the timer", conn: &stallConn{}, fn: func(context.Context, Tx) error {
+			return sqlStateErr("57014") // e.g. a server statement_timeout
+		}},
+		{name: "schema error after the timer", conn: &stallConn{}, fn: afterTimer(schemaErr(sqlStateErr("42P01")))},
+		{name: "unknown key after the timer", conn: &stallConn{}, fn: afterTimer(bucket.UnknownKey("k"))},
+		{name: "plain error after the timer", conn: &stallConn{}, fn: afterTimer(errors.New("bad row"))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := fakeLimiter(t, tc.conn).inTx(context.Background(), tc.fn)
@@ -126,13 +139,25 @@ func TestInTxMarksOpTimeoutBeforeCommit(t *testing.T) {
 // context (cancellation, or a deadline shorter than OpTimeout, like MaxWait)
 // is never Transient; core.Wait reports it as the ended wait.
 func TestInTxCallerContextNotTransient(t *testing.T) {
-	short, cancelShort := context.WithTimeout(context.Background(), fakeOpTimeout/5)
-	defer cancelShort()
-	canceled, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(fakeOpTimeout/5, cancel)
-	for name, ctx := range map[string]context.Context{"deadline": short, "canceled": canceled} {
+	// Each context ends while its own attempt is stalled in SET LOCAL.
+	for name, newCtx := range map[string]func() (context.Context, context.CancelFunc){
+		"deadline": func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), fakeOpTimeout/5)
+		},
+		"canceled": func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(fakeOpTimeout/5, cancel)
+			return ctx, cancel
+		},
+	} {
 		t.Run(name, func(t *testing.T) {
+			ctx, cancel := newCtx()
+			defer cancel()
+			start := time.Now()
 			err := fakeLimiter(t, &stallConn{step: "set"}).inTx(ctx, func(context.Context, Tx) error { return nil })
+			if el := time.Since(start); el < fakeOpTimeout/10 {
+				t.Fatalf("inTx returned after %v: the context ended before the attempt stalled", el)
+			}
 			if err == nil || core.IsTransient(err) || core.IsUnknown(err) {
 				t.Fatalf("inTx = %v, want an unmarked error", err)
 			}

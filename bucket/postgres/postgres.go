@@ -154,12 +154,25 @@ func (l *Limiter) inTx(ctx context.Context, fn func(context.Context, Tx) error) 
 var errOpTimeout = errors.New("bucket: OpTimeout expired")
 
 // preCommit marks err core.Transient when it ended an attempt before COMMIT
-// because of the attempt's own OpTimeout: opCtx's timer fired (its cause is
-// errOpTimeout, which a caller's cancellation or deadline never sets), or
-// the server's lock_timeout (SQLSTATE 55P03), which inTx sets to OpTimeout,
-// fired first. The match reads no driver error shape beyond SQLState.
+// because of the attempt's own OpTimeout, and is itself a timeout:
+//
+//   - opCtx's timer fired (its cause is errOpTimeout, which a caller's
+//     cancellation or deadline never sets) and err is that expiry, as
+//     database/sql and pgx report it (wrapping context.DeadlineExceeded) or
+//     as a canceled statement (SQLSTATE 57014, lib/pq); or
+//   - the server's lock_timeout (SQLSTATE 55P03), which inTx sets to
+//     OpTimeout, fired first.
+//
+// Any other error stays as is even when the timer had fired: a definitive
+// failure (a schema error, an unknown key, a failed query) that races the
+// timer must still end the wait. A timeout in a shape this doesn't know is
+// left unmarked too, which ends the wait as before #197.
 func preCommit(opCtx context.Context, err error) error {
-	if errors.Is(context.Cause(opCtx), errOpTimeout) || isLockTimeout(err) {
+	if isLockTimeout(err) {
+		return core.Transient(err)
+	}
+	if errors.Is(context.Cause(opCtx), errOpTimeout) &&
+		(errors.Is(err, context.DeadlineExceeded) || hasSQLState(err, "57014")) {
 		return core.Transient(err)
 	}
 	return err

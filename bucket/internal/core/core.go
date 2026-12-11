@@ -177,7 +177,7 @@ func Wait(ctx context.Context, key string, w Waiter, try func(context.Context) (
 		return &bucket.LimitError{Key: key, Reason: "wait exceeded MaxWait " + when, RetryAfter: retryAfter}
 	}
 	backoff := w.Initial
-	var retryAfter time.Duration
+	var retryAfter, hint time.Duration
 	transient := 0
 	for {
 		if waitCtx.Err() != nil {
@@ -188,11 +188,13 @@ func Wait(ctx context.Context, key string, w Waiter, try func(context.Context) (
 			if waitCtx.Err() != nil && !IsUnknown(err) {
 				return nil, ended("while acquiring", retryAfter)
 			}
-			// A transient attempt backs off as for a refusal, keeping the
-			// last RetryAfter hint for an ended wait to report.
+			// A transient attempt backs off as for a refusal. It carries no
+			// hint: the last one is kept for an ended wait to report, but
+			// is stale, so it doesn't cap this sleep.
 			if transient, err = countTransient(transient, err); err != nil {
 				return nil, err
 			}
+			hint = 0
 		} else {
 			transient = 0
 			if res.Lease != nil {
@@ -202,10 +204,11 @@ func Wait(ctx context.Context, key string, w Waiter, try func(context.Context) (
 				return nil, &bucket.LimitError{Key: key, Reason: res.Impossible, Permanent: true}
 			}
 			retryAfter = res.RetryAfter
+			hint = retryAfter
 		}
 		sleep := jitter(backoff)
-		if retryAfter > 0 {
-			sleep = min(sleep, retryAfter)
+		if hint > 0 {
+			sleep = min(sleep, hint)
 		}
 		t := time.NewTimer(sleep)
 		select {

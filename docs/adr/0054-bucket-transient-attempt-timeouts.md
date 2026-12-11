@@ -28,22 +28,36 @@ capacity of a `MaxConcurrency: 2` bucket.
 
 1. **`inTx` marks an `OpTimeout` expiry before COMMIT as `core.Transient`.**
    That covers `BEGIN`, `SET LOCAL lock_timeout` and the attempt body. The
-   transaction rolled back, so nothing was admitted. An expiry is
-   recognized without reading driver error shapes: `inTx`'s context is
-   built with `context.WithTimeoutCause` and a private cause that only its
-   own timer sets, so the caller's cancellation or deadline (including
-   `MaxWait`, which arrives through the caller's context) is never
-   transient. The server-side half of the same budget, `lock_timeout`
-   (SQLSTATE `55P03`, which `inTx` sets to `OpTimeout`), is marked too:
-   the lock wait starts after the client timer, so it normally fires
-   second, but when it fires first it is the same stall.
+   transaction rolled back, so nothing was admitted. An error is marked only
+   when it is the expiry itself:
+   - `inTx`'s context, built with `context.WithTimeoutCause` and a private
+     cause that only its own timer sets, has expired, **and** the error is
+     that expiry: it wraps `context.DeadlineExceeded` (database/sql and
+     pgx) or carries SQLSTATE `57014`, a canceled statement (lib/pq). The
+     caller's cancellation or deadline (including `MaxWait`, which arrives
+     through the caller's context) sets a different cause and is never
+     transient.
+   - Or it carries SQLSTATE `55P03`: the server-side half of the same
+     budget, `lock_timeout`, which `inTx` sets to `OpTimeout`. The lock
+     wait starts after the client timer, so it normally fires second, but
+     when it fires first it is the same stall. The package uses no
+     `NOWAIT`, so `55P03` has no other source.
+
+   Any other error stays unmarked even when the timer had fired. A
+   definitive failure that races the timer (a schema error, an unknown key,
+   a failed query) must still end the wait, not be waited out and reported
+   as a retryable refusal when `MaxWait` ends during the backoff. A timeout
+   in a shape this rule doesn't know is left unmarked too, which ends the
+   wait as before this ADR, the safe direction.
 2. **Unknown wins over Transient.** A failed COMMIT stays `core.Unknown`,
    even when `OpTimeout` caused it, and ends the wait as before.
    `core.IsTransient` is false for any error that is also Unknown,
    whichever marker is outermost.
 3. **`core.Wait` waits out a transient attempt like a "doesn't fit yet"
-   result**: it backs off on the same jittered schedule and polls again,
-   keeping the last `RetryAfter` hint for an ended wait to report.
+   result**: it backs off on the same jittered schedule and polls again.
+   The attempt carries no `RetryAfter` hint. An earlier refusal's hint is
+   kept for an ended wait to report, but it is stale, so it doesn't cap the
+   sleep after a transient attempt.
 4. **`core.MaxTransient` (3) transient attempts in a row end the wait**
    with the last attempt's error, so a database that keeps timing out still
    fails within about three `OpTimeout`s and the caller can fall back. Any
@@ -90,9 +104,10 @@ capacity of a `MaxConcurrency: 2` bucket.
   unknown outcome is never a refusal).
 - `bucket/internal/core` (`Transient`, `IsTransient`, `MaxTransient`,
   `countTransient`, `Wait`); `bucket/postgres` (`inTx`, `preCommit`,
-  `isLockTimeout`); README "Shared limits" notes.
+  `isLockTimeout`, `hasSQLState`); README "Shared limits" notes.
 - Tests: `core`'s `TestWaitRetriesTransient`, `TestWaitTransientInARow`,
-  `TestWaitUnknownWinsOverTransient`, `TestWaitTransientThenWaitEnds`;
+  `TestWaitUnknownWinsOverTransient`, `TestWaitTransientThenWaitEnds`,
+  `TestWaitTransientIgnoresStaleHint`;
   `postgres`'s `TestInTxMarksOpTimeoutBeforeCommit`,
   `TestInTxCallerContextNotTransient` (a fake driver, no database),
   `TestAcquireOutlastsTimedOutAttempt`, `TestAcquireEndsAfterTransientInARow`.

@@ -17,10 +17,12 @@ import (
 // (#197).
 
 // stallConn fails the named step: with err when set, otherwise by blocking
-// until the statement's context ends (a stalled round trip).
+// until the statement's context ends (a stalled round trip) and returning
+// stallErr, or the context's error when that is nil.
 type stallConn struct {
-	err  error
-	step string // "begin" or "set"; anything else fails nothing
+	err      error
+	stallErr error
+	step     string // "begin" or "set"; anything else fails nothing
 }
 
 func (c *stallConn) fail(ctx context.Context) error {
@@ -28,6 +30,9 @@ func (c *stallConn) fail(ctx context.Context) error {
 		return c.err
 	}
 	<-ctx.Done()
+	if c.stallErr != nil {
+		return c.stallErr
+	}
 	return ctx.Err()
 }
 
@@ -114,10 +119,16 @@ func TestInTxMarksOpTimeoutBeforeCommit(t *testing.T) {
 		{name: "failed query", conn: &stallConn{}, fn: func(context.Context, Tx) error {
 			return sqlStateErr("42P01")
 		}},
-		{name: "canceled statement after the timer", conn: &stallConn{}, fn: afterTimer(sqlStateErr("57014")), transient: true},
-		{name: "canceled statement without the timer", conn: &stallConn{}, fn: func(context.Context, Tx) error {
-			return sqlStateErr("57014") // e.g. a server statement_timeout
+		// pgx's stdlib adapter: a statement the expired context stopped
+		// before it was sent.
+		{name: "bad conn after the timer", conn: &stallConn{}, fn: afterTimer(driver.ErrBadConn), transient: true},
+		{name: "bad conn at set lock_timeout after the timer", conn: &stallConn{step: "set", stallErr: driver.ErrBadConn}, fn: ok, transient: true},
+		{name: "bad conn without the timer", conn: &stallConn{}, fn: func(context.Context, Tx) error {
+			return driver.ErrBadConn
 		}},
+		// 57014 is both lib/pq's canceled statement and a server
+		// statement_timeout; it can't be told apart, so it stays terminal.
+		{name: "canceled statement after the timer", conn: &stallConn{}, fn: afterTimer(sqlStateErr("57014"))},
 		{name: "schema error after the timer", conn: &stallConn{}, fn: afterTimer(schemaErr(sqlStateErr("42P01")))},
 		{name: "unknown key after the timer", conn: &stallConn{}, fn: afterTimer(bucket.UnknownKey("k"))},
 		{name: "plain error after the timer", conn: &stallConn{}, fn: afterTimer(errors.New("bad row"))},

@@ -16,6 +16,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"time"
@@ -154,25 +155,28 @@ func (l *Limiter) inTx(ctx context.Context, fn func(context.Context, Tx) error) 
 var errOpTimeout = errors.New("bucket: OpTimeout expired")
 
 // preCommit marks err core.Transient when it ended an attempt before COMMIT
-// because of the attempt's own OpTimeout, and is itself a timeout:
+// because of the attempt's own OpTimeout, and is itself that timeout:
 //
 //   - opCtx's timer fired (its cause is errOpTimeout, which a caller's
-//     cancellation or deadline never sets) and err is that expiry, as
-//     database/sql and pgx report it (wrapping context.DeadlineExceeded) or
-//     as a canceled statement (SQLSTATE 57014, lib/pq); or
+//     cancellation or deadline never sets) and err is the expiry as
+//     database/sql and pgx report it: wrapping context.DeadlineExceeded, or
+//     driver.ErrBadConn, which pgx's stdlib adapter returns for a statement
+//     the expired context stopped before it was sent; or
 //   - the server's lock_timeout (SQLSTATE 55P03), which inTx sets to
 //     OpTimeout, fired first.
 //
 // Any other error stays as is even when the timer had fired: a definitive
-// failure (a schema error, an unknown key, a failed query) that races the
-// timer must still end the wait. A timeout in a shape this doesn't know is
-// left unmarked too, which ends the wait as before #197.
+// failure (a schema error, an unknown key, a failed query, a server
+// statement_timeout) that races the timer must still end the wait. A
+// timeout in a shape this doesn't know (lib/pq's canceled statement,
+// SQLSTATE 57014, which a server statement_timeout shares) is left
+// unmarked too, which ends the wait as before #197.
 func preCommit(opCtx context.Context, err error) error {
 	if isLockTimeout(err) {
 		return core.Transient(err)
 	}
 	if errors.Is(context.Cause(opCtx), errOpTimeout) &&
-		(errors.Is(err, context.DeadlineExceeded) || hasSQLState(err, "57014")) {
+		(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, driver.ErrBadConn)) {
 		return core.Transient(err)
 	}
 	return err

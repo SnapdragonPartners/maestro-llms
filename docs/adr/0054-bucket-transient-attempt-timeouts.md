@@ -32,11 +32,13 @@ capacity of a `MaxConcurrency: 2` bucket.
    when it is the expiry itself:
    - `inTx`'s context, built with `context.WithTimeoutCause` and a private
      cause that only its own timer sets, has expired, **and** the error is
-     that expiry: it wraps `context.DeadlineExceeded` (database/sql and
-     pgx) or carries SQLSTATE `57014`, a canceled statement (lib/pq). The
-     caller's cancellation or deadline (including `MaxWait`, which arrives
-     through the caller's context) sets a different cause and is never
-     transient.
+     that expiry as database/sql and pgx report it: it wraps
+     `context.DeadlineExceeded`, or it is `driver.ErrBadConn`, which pgx's
+     stdlib adapter returns for a statement the expired context stopped
+     before it was sent. The caller's cancellation or deadline (including
+     `MaxWait`, which arrives through the caller's context) sets a
+     different cause and is never transient. Without the timer,
+     `ErrBadConn` is a connection failure and stays terminal.
    - Or it carries SQLSTATE `55P03`: the server-side half of the same
      budget, `lock_timeout`, which `inTx` sets to `OpTimeout`. The lock
      wait starts after the client timer, so it normally fires second, but
@@ -45,10 +47,14 @@ capacity of a `MaxConcurrency: 2` bucket.
 
    Any other error stays unmarked even when the timer had fired. A
    definitive failure that races the timer (a schema error, an unknown key,
-   a failed query) must still end the wait, not be waited out and reported
-   as a retryable refusal when `MaxWait` ends during the backoff. A timeout
-   in a shape this rule doesn't know is left unmarked too, which ends the
-   wait as before this ADR, the safe direction.
+   a failed query, a server `statement_timeout`) must still end the wait,
+   not be waited out and reported as a retryable refusal when `MaxWait`
+   ends during the backoff. A timeout in a shape this rule doesn't know is
+   left unmarked too, which ends the wait as before this ADR, the safe
+   direction. In particular SQLSTATE `57014` is not matched: it is both
+   lib/pq's canceled statement and a server `statement_timeout`, which only
+   the message text tells apart, so a lib/pq user's timed-out attempt still
+   ends the wait.
 2. **Unknown wins over Transient.** A failed COMMIT stays `core.Unknown`,
    even when `OpTimeout` caused it, and ends the wait as before.
    `core.IsTransient` is false for any error that is also Unknown,
@@ -104,7 +110,7 @@ capacity of a `MaxConcurrency: 2` bucket.
   unknown outcome is never a refusal).
 - `bucket/internal/core` (`Transient`, `IsTransient`, `MaxTransient`,
   `countTransient`, `Wait`); `bucket/postgres` (`inTx`, `preCommit`,
-  `isLockTimeout`, `hasSQLState`); README "Shared limits" notes.
+  `isLockTimeout`); README "Shared limits" notes.
 - Tests: `core`'s `TestWaitRetriesTransient`, `TestWaitTransientInARow`,
   `TestWaitUnknownWinsOverTransient`, `TestWaitTransientThenWaitEnds`,
   `TestWaitTransientIgnoresStaleHint`;

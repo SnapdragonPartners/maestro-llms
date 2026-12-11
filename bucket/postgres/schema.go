@@ -83,12 +83,9 @@ func CheckSchema(ctx context.Context, db *sql.DB) error {
 type sqlState interface{ SQLState() string }
 
 // isLockTimeout reports a lock wait ended by lock_timeout (lock_not_available).
-func isLockTimeout(err error) bool { return hasSQLState(err, "55P03") }
-
-// hasSQLState reports whether err carries a database error with this SQLSTATE.
-func hasSQLState(err error, code string) bool {
+func isLockTimeout(err error) bool {
 	var s sqlState
-	return errors.As(err, &s) && s.SQLState() == code
+	return errors.As(err, &s) && s.SQLState() == "55P03"
 }
 
 // isSchemaMissing reports an undefined table, column or schema.

@@ -142,6 +142,20 @@ func TestInTxMarksOpTimeoutBeforeCommit(t *testing.T) {
 		{name: "bad conn without the timer", conn: &stallConn{}, fn: func(context.Context, Tx) error {
 			return driver.ErrBadConn
 		}},
+		// database/sql rolls the transaction back itself once its context
+		// ends; the body's next statement then gets sql.ErrTxDone.
+		{name: "statement after database/sql's own rollback", conn: &stallConn{}, fn: func(ctx context.Context, tx Tx) error {
+			<-ctx.Done()
+			for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
+				_, err := tx.Exec(context.WithoutCancel(ctx), "SELECT 1") // a live context: only the tx is done
+				if errors.Is(err, sql.ErrTxDone) || time.Now().After(deadline) {
+					return err
+				}
+			}
+		}, transient: true},
+		{name: "tx done without the timer", conn: &stallConn{}, fn: func(context.Context, Tx) error {
+			return sql.ErrTxDone
+		}},
 		// 57014 is both lib/pq's canceled statement and a server
 		// statement_timeout; it can't be told apart, so it stays terminal.
 		{name: "canceled statement after the timer", conn: &stallConn{}, fn: afterTimer(sqlStateErr("57014"))},

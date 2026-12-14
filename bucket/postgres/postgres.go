@@ -169,9 +169,11 @@ var errOpTimeout = errors.New("bucket: OpTimeout expired")
 //
 //   - opCtx's timer fired (its cause is errOpTimeout, which a caller's
 //     cancellation or deadline never sets) and err is the expiry as
-//     database/sql and pgx report it: wrapping context.DeadlineExceeded, or
+//     database/sql and pgx report it: wrapping context.DeadlineExceeded;
 //     driver.ErrBadConn, which pgx's stdlib adapter returns for a statement
-//     the expired context stopped before it was sent; or
+//     the expired context stopped before it was sent; or sql.ErrTxDone,
+//     which a statement gets once database/sql has rolled the transaction
+//     back itself because its context ended; or
 //   - the server's lock_timeout (SQLSTATE 55P03), which inTx sets to
 //     OpTimeout, fired first.
 //
@@ -186,13 +188,14 @@ func preCommit(opCtx context.Context, err error) error {
 		return core.Transient(err)
 	}
 	if errors.Is(context.Cause(opCtx), errOpTimeout) &&
-		(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, driver.ErrBadConn)) {
+		(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, driver.ErrBadConn) ||
+			errors.Is(err, sql.ErrTxDone)) {
 		return core.Transient(err)
 	}
 	return err
 }
 
-// row is a locked bucket row.// row is a locked bucket row.
+// row is a locked bucket row.
 type row struct {
 	lastRefill time.Time
 	limits     bucket.Limits

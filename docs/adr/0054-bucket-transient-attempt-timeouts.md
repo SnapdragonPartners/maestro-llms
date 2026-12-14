@@ -1,6 +1,6 @@
 # 0054. `bucket`: a timed-out acquire attempt is transient before COMMIT, unknown at COMMIT
 
-- **Status:** Accepted; amends [ADR-0025](0025-bucket-distributed-limiter.md) and [ADR-0052](0052-bucket-detached-leases.md)
+- **Status:** Accepted; amends [ADR-0025](0025-bucket-distributed-limiter.md), [ADR-0046](0046-bucket-caller-transactions.md) (a lock-blocked `Acquire`) and [ADR-0052](0052-bucket-detached-leases.md)
 - **Date:** 2026-12-11
 
 ## Context
@@ -33,9 +33,11 @@ capacity of a `MaxConcurrency: 2` bucket.
    - `inTx`'s context, built with `context.WithTimeoutCause` and a private
      cause that only its own timer sets, has expired, **and** the error is
      that expiry as database/sql and pgx report it: it wraps
-     `context.DeadlineExceeded`, or it is `driver.ErrBadConn`, which pgx's
+     `context.DeadlineExceeded`; it is `driver.ErrBadConn`, which pgx's
      stdlib adapter returns for a statement the expired context stopped
-     before it was sent. The caller's cancellation or deadline (including
+     before it was sent; or it is `sql.ErrTxDone`, which a statement gets
+     once database/sql has rolled the transaction back itself because its
+     context ended. The caller's cancellation or deadline (including
      `MaxWait`, which arrives through the caller's context) sets a
      different cause and is never transient. Without the timer,
      `ErrBadConn` is a connection failure and stays terminal.
@@ -103,9 +105,9 @@ capacity of a `MaxConcurrency: 2` bucket.
 - An `Acquire` on `bucket/postgres` survives up to two timed-out attempts
   in a row. A database that times out on every attempt fails the wait
   after about `3 × OpTimeout` plus backoff instead of one `OpTimeout`.
-- An error returned after three transient attempts reads `bucket: N
-  attempts in a row failed: <last error>`, and still unwraps to the
-  driver's error.
+- An error returned after three transient attempts reads `3 attempts in
+  a row failed: <last error>` (the last error carries its own `bucket: `
+  prefix), and still unwraps to the driver's error.
 - A long-held bucket row lock (for example an admin transaction holding
   `LockLimits`) now costs a waiting `Acquire` three `OpTimeout`s, not one,
   before it fails.

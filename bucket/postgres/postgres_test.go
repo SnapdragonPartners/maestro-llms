@@ -584,6 +584,96 @@ func TestMaxWaitBoundsALockWait(t *testing.T) {
 	}
 }
 
+// TestAcquireOutlastsTimedOutAttempt: an attempt that times out on
+// OpTimeout before COMMIT doesn't end the wait; the next poll admits once
+// the stall clears (#197). Here the stall is a held bucket lock, released
+// only once a second attempt is seen waiting on it, so the first attempt
+// has certainly timed out.
+func TestAcquireOutlastsTimedOutAttempt(t *testing.T) {
+	op := 300 * time.Millisecond
+	db := openMain(t)
+	l := newLimiter(t, db, Config{OpTimeout: op, MaxWait: 10 * time.Second, PollInterval: 50 * time.Millisecond})
+	name := bucketName(t)
+	ensure(t, l, name, bucket.Limits{MaxConcurrency: 1})
+	unlock := lockBucketRow(t, name)
+	defer unlock() // a no-op once committed
+
+	type result struct {
+		lease bucket.Lease
+		err   error
+	}
+	got := make(chan result, 1)
+	go func() {
+		ls, err := l.Acquire(context.Background(), name, 0)
+		got <- result{ls, err}
+	}()
+
+	// Each attempt's lock wait is a backend waiting on a Lock with its own
+	// query_start; a second distinct one means the first attempt is over.
+	seen := map[time.Time]bool{}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(seen) < 2 {
+		select {
+		case res := <-got:
+			t.Fatalf("Acquire returned before a second attempt waited: %v, %v", res.lease, res.err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("saw %d waiting attempts in 5s, want 2", len(seen))
+		}
+		rows, err := db.Query(`
+SELECT query_start FROM pg_stat_activity
+WHERE datname = current_database() AND wait_event_type = 'Lock'
+  AND query LIKE '%FROM bucket.bucket%FOR UPDATE%'`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var qs time.Time
+			if err := rows.Scan(&qs); err != nil {
+				t.Fatal(err)
+			}
+			seen[qs] = true
+		}
+		_ = rows.Close()
+		time.Sleep(5 * time.Millisecond)
+	}
+	unlock()
+	res := <-got
+	if res.err != nil {
+		t.Fatalf("Acquire after a timed-out attempt: %v", res.err)
+	}
+	if n := liveLeases(t, db, name); n != 1 {
+		t.Fatalf("live leases = %d, want 1", n)
+	}
+	_ = res.lease.Release(context.Background())
+}
+
+// TestAcquireEndsAfterTransientInARow: when every attempt times out, the
+// wait ends after core.MaxTransient attempts with the backend error, not a
+// refusal and not at MaxWait, and nothing is admitted.
+func TestAcquireEndsAfterTransientInARow(t *testing.T) {
+	op := 200 * time.Millisecond
+	db := openMain(t)
+	l := newLimiter(t, db, Config{OpTimeout: op, MaxWait: time.Minute, PollInterval: 10 * time.Millisecond})
+	name := bucketName(t)
+	ensure(t, l, name, bucket.Limits{MaxConcurrency: 1})
+	unlock := lockBucketRow(t, name)
+	defer unlock()
+	start := time.Now()
+	_, err := l.Acquire(context.Background(), name, 0)
+	var le *bucket.LimitError
+	if err == nil || errors.As(err, &le) || !strings.Contains(err.Error(), "3 attempts in a row failed") {
+		t.Fatalf("Acquire under a lock held throughout = %v, want the backend error after 3 attempts", err)
+	}
+	if el := time.Since(start); el < 3*op || el > 10*op {
+		t.Fatalf("Acquire took %v, want about 3 x OpTimeout (%v)", el, op)
+	}
+	if n := liveLeases(t, db, name); n != 0 {
+		t.Fatalf("live leases = %d, want 0", n)
+	}
+}
+
 // TestOpTimeoutBoundsOperations: Adjust and Release return within about
 // OpTimeout when the rows they need are locked, even on a context with no
 // deadline; a renewal blocked for less than a TTL is transient.

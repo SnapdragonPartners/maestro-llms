@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -208,5 +209,145 @@ func TestWaitReturnsUnknownAsIs(t *testing.T) {
 	}
 	if Unknown(nil) != nil || IsUnknown(cause) {
 		t.Fatal("Unknown(nil) or IsUnknown on an unmarked error")
+	}
+}
+
+// A transient attempt is waited out like a refusal; the wait succeeds when
+// a later attempt admits (#197).
+func TestWaitRetriesTransient(t *testing.T) {
+	timeout := Transient(context.DeadlineExceeded)
+	// transient, refusal, transient, transient, admit: the refusal resets
+	// the count, so MaxTransient in a row is never reached.
+	script := []error{timeout, nil, timeout, timeout, nil}
+	calls := 0
+	got, err := Wait(context.Background(), "k", Waiter{Initial: time.Millisecond, Max: time.Millisecond},
+		func(context.Context) (Result, error) {
+			e := script[calls]
+			calls++
+			if e != nil {
+				return Result{}, e
+			}
+			if calls == len(script) {
+				return Result{Lease: fakeLease{}}, nil
+			}
+			return Result{RetryAfter: time.Millisecond}, nil
+		})
+	if err != nil || got == nil || calls != len(script) {
+		t.Fatalf("Wait = %v, %v after %d calls, want a lease after %d", got, err, calls, len(script))
+	}
+}
+
+// MaxTransient transient attempts in a row end the wait with the last
+// attempt's error, not a refusal.
+func TestWaitTransientInARow(t *testing.T) {
+	cause := fmt.Errorf("set lock_timeout: %w", context.DeadlineExceeded)
+	calls := 0
+	_, err := Wait(context.Background(), "k", Waiter{MaxWait: time.Minute, Initial: time.Millisecond, Max: time.Millisecond},
+		func(context.Context) (Result, error) {
+			calls++
+			return Result{}, Transient(cause)
+		})
+	var le *bucket.LimitError
+	if errors.As(err, &le) || !errors.Is(err, cause) || calls != MaxTransient {
+		t.Fatalf("Wait = %v after %d calls, want the transient error after %d", err, calls, MaxTransient)
+	}
+	if !strings.Contains(err.Error(), "3 attempts in a row failed") {
+		t.Fatalf("error %q does not say the attempts failed in a row", err)
+	}
+}
+
+// Unknown wins over Transient: an attempt whose outcome is unknown ends the
+// wait at once, never retried.
+func TestWaitUnknownWinsOverTransient(t *testing.T) {
+	cause := errors.New("commit: deadline exceeded")
+	for name, marked := range map[string]error{
+		"unknown(transient)": Unknown(Transient(cause)),
+		"transient(unknown)": Transient(Unknown(cause)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			_, err := Wait(context.Background(), "k", Waiter{Initial: time.Millisecond, Max: time.Millisecond},
+				func(context.Context) (Result, error) { calls++; return Result{}, marked })
+			if calls != 1 || !IsUnknown(err) || IsTransient(err) || !errors.Is(err, cause) {
+				t.Fatalf("Wait = %v after %d calls, want the Unknown error after 1", err, calls)
+			}
+		})
+	}
+	if Transient(nil) != nil || IsTransient(cause) {
+		t.Fatal("Transient(nil) or IsTransient on an unmarked error")
+	}
+}
+
+// The caller's context and MaxWait still end a wait that is backing off
+// after a transient attempt, as a refusal.
+func TestWaitTransientThenWaitEnds(t *testing.T) {
+	timeout := Transient(context.DeadlineExceeded)
+	_, err := Wait(context.Background(), "k", Waiter{MaxWait: 30 * time.Millisecond, Initial: time.Hour, Max: time.Hour},
+		func(context.Context) (Result, error) { return Result{}, timeout })
+	var le *bucket.LimitError
+	if !errors.As(err, &le) || !strings.Contains(le.Reason, "MaxWait") || le.Cause != nil {
+		t.Fatalf("MaxWait during transient backoff: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	_, err = Wait(ctx, "k", Waiter{Initial: time.Millisecond, Max: time.Millisecond},
+		func(context.Context) (Result, error) {
+			if calls++; calls == 2 {
+				cancel()
+			}
+			return Result{}, timeout
+		})
+	if !errors.As(err, &le) || !errors.Is(err, context.Canceled) || calls != 2 {
+		t.Fatalf("ctx canceled during transient attempts: %v after %d calls", err, calls)
+	}
+}
+
+// A transient attempt carries no RetryAfter hint: an earlier refusal's short
+// hint doesn't cap the backoff after it (it is stale), but an ended wait
+// still reports the last hint.
+func TestWaitTransientIgnoresStaleHint(t *testing.T) {
+	var transientDone time.Time
+	var gap time.Duration
+	calls := 0
+	_, err := Wait(context.Background(), "k", Waiter{Initial: 100 * time.Millisecond, Max: 100 * time.Millisecond},
+		func(context.Context) (Result, error) {
+			calls++
+			switch calls {
+			case 1:
+				return Result{RetryAfter: time.Millisecond}, nil
+			case 2:
+				transientDone = time.Now()
+				return Result{}, Transient(context.DeadlineExceeded)
+			default:
+				gap = time.Since(transientDone)
+				return Result{Lease: fakeLease{}}, nil
+			}
+		})
+	if err != nil || calls != 3 {
+		t.Fatalf("Wait = %v after %d calls", err, calls)
+	}
+	if gap < 50*time.Millisecond { // jitter(100ms) is at least 50ms
+		t.Fatalf("backoff after a transient attempt was %v: capped by the stale 1ms hint", gap)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls = 0
+	_, err = Wait(ctx, "k", Waiter{Initial: time.Millisecond, Max: time.Millisecond},
+		func(ctx context.Context) (Result, error) {
+			calls++
+			switch calls {
+			case 1:
+				return Result{RetryAfter: time.Hour}, nil
+			case 2:
+				return Result{}, Transient(context.DeadlineExceeded)
+			default:
+				cancel()
+				return Result{}, ctx.Err()
+			}
+		})
+	var le *bucket.LimitError
+	if !errors.As(err, &le) || le.RetryAfter != time.Hour {
+		t.Fatalf("ended wait after a transient attempt = %#v, want the last hint (1h)", err)
 	}
 }

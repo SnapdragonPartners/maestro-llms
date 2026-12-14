@@ -1,6 +1,6 @@
 # 0046. `bucket/postgres`: limit changes in a caller's transaction (`EnsureTx`, `LockLimits`, `Limits`)
 
-- **Status:** Accepted; amends [ADR-0025](0025-bucket-distributed-limiter.md); amended by [ADR-0054](0054-bucket-transient-attempt-timeouts.md) (a lock-blocked `Acquire` fails after about 3 × `OpTimeout`)
+- **Status:** Accepted; amends [ADR-0025](0025-bucket-distributed-limiter.md); amended by [ADR-0054](0054-bucket-transient-attempt-timeouts.md) (a lock-blocked `Acquire` polls again after a recognized timeout, up to three in a row)
 - **Date:** 2026-11-14
 
 ## Context
@@ -88,8 +88,10 @@ func (l *Limiter) EnsureTx(ctx context.Context, tx Tx, name string, limits bucke
 - **The row lock blocks the bucket's traffic.** While the caller's
   transaction holds the lock, every `Acquire` and `Adjust` on that bucket
   waits and fails after `OpTimeout` (5s by default). (Since ADR-0054, an
-  `Acquire` polls again after each timed-out attempt and fails after three
-  in a row, about 3 × `OpTimeout`.) A failed `Adjust` loses
+  `Acquire` polls again after each attempt that times out in a recognized
+  shape and fails after three in a row, about 3 × `OpTimeout` plus
+  backoff, unless `MaxWait` or the caller's context ends it sooner; with
+  lib/pq, a timeout reported as SQLSTATE `57014` still ends it after one.) A failed `Adjust` loses
   the actual usage of a call that already ran. Renewal and `Release` don't
   touch the bucket row and are unaffected. Callers lock last, write their
   audit record, commit, and don't wait on anything while holding the lock.

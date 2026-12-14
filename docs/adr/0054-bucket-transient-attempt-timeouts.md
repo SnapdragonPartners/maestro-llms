@@ -74,7 +74,8 @@ capacity of a `MaxConcurrency: 2` bucket.
    sleep after a transient attempt.
 4. **`core.MaxTransient` (3) transient attempts in a row end the wait**
    with the last attempt's error, so a database that keeps timing out still
-   fails within about three `OpTimeout`s and the caller can fall back. Any
+   fails within about three `OpTimeout`s plus the backoff between them,
+   and the caller can fall back. Any
    other outcome (a refusal, an admission) resets the count. `MaxWait` and
    the caller's context still end the wait as a `*bucket.LimitError`,
    during a transient attempt or its backoff.
@@ -103,14 +104,17 @@ capacity of a `MaxConcurrency: 2` bucket.
 ## Consequences
 
 - An `Acquire` on `bucket/postgres` survives up to two timed-out attempts
-  in a row. A database that times out on every attempt fails the wait
-  after about `3 × OpTimeout` plus backoff instead of one `OpTimeout`.
+  in a row, for timeouts in a recognized shape (decision 1). A database
+  that times out that way on every attempt fails the wait after about
+  `3 × OpTimeout` plus backoff instead of one `OpTimeout`.
 - An error returned after three transient attempts reads `3 attempts in
   a row failed: <last error>` (the last error carries its own `bucket: `
   prefix), and still unwraps to the driver's error.
 - A long-held bucket row lock (for example an admin transaction holding
-  `LockLimits`) now costs a waiting `Acquire` three `OpTimeout`s, not one,
-  before it fails.
+  `LockLimits`) now costs a waiting `Acquire` up to three `OpTimeout`s plus
+  backoff, not one, before it fails, when the timeouts come back in a
+  recognized shape (decision 1) and `MaxWait` or the caller's context
+  doesn't end the wait sooner.
 
 ## References
 

@@ -1,6 +1,6 @@
 # 0050. `mcpserver`: serve `toolloop.Tool` over MCP, as an OAuth resource server
 
-- **Status:** Accepted; §6's DNS-rebinding default amended for reverse proxies (2026-11-23, #188), and a request's `_meta` passed to `Execute` (2026-11-24, #200); see the amendments at the end
+- **Status:** Accepted; §6's DNS-rebinding default amended for reverse proxies (2026-11-23, #188), a request's `_meta` passed to `Execute` (2026-11-24, #200), and request bodies bounded (2026-12-19, #215); see the amendments at the end
 - **Date:** 2026-11-17
 
 ## Context
@@ -304,8 +304,8 @@ with JSON responses (`Stateless`, `JSONResponse`):
   and plain JSON passes through proxies that buffer or cut SSE.
 - The SDK's defaults stay: DNS-rebinding protection for loopback
   addresses, and its request body limit. (Amended: `Options.AllowedHosts`,
-  and a default with `Auth` that accepts `Resource`'s host; see the
-  amendment at the end.)
+  and a default with `Auth` that accepts `Resource`'s host; and this
+  package's own body bounds. See the amendments at the end.)
 - CORS, rate limiting, IP allowlisting and ChatGPT's optional mTLS are the
   app's middleware around `Handler`.
 
@@ -570,3 +570,55 @@ Rejected alternatives:
   would need the request's bytes, which the go-sdk has already decoded.
   Re-encoding them gains nothing, and the client sends a `map[string]any`
   too.
+
+## Amendment: bounded request bodies (2026-12-19, #215)
+
+§6 kept the go-sdk's body limit (4 MiB, 413), which was not configurable
+here, and nothing bounded how long a body may take to arrive. A client can
+send headers with a `Content-Length` and withhold the body. That holds a
+connection even when the request is refused without reading the body: before
+net/http writes a response, it drains what is left of a small body, and that
+read has no deadline unless the app set `http.Server.ReadTimeout`. That
+setting is server-wide and easy to forget, and the time a token check takes
+counts against it. gateway-mcp wrote its own bounds, and Morris needs the
+same ones, so they move here:
+
+```go
+MaxBodyBytes    int64         // zero: 4 MiB; negative: no bound
+BodyReadTimeout time.Duration // zero: 10 s; negative: no deadline
+```
+
+- **Outermost.** The bounds wrap the Host check and the bearer check, so
+  the deadline covers the drain behind a 403 or 401 too. `MetadataHandler`
+  gets them for the same reason: its 405 to a `POST` drains a body.
+- **The deadline covers the body, not the call.** It is set when a request
+  with a body starts, restarted at the first read, and cleared when the
+  body has been read to the end, so `Execute` can run past it. The restart
+  keeps a slow token check from using up the client's time (a client that
+  sent `Expect: 100-continue` sends nothing before that read). On HTTP/2 an
+  expired stream deadline is final, so there a token check longer than
+  `BodyReadTimeout` still fails the request. It is one deadline for the
+  whole body, not one per read, so trickling bytes doesn't extend it.
+- **Errors.** Too large is the go-sdk's 413, as before. Too slow is its 400
+  with a fixed reason: the network error it would otherwise echo names the
+  connection's addresses.
+- **The size default stays 4 MiB.** #215 proposed about 1 MiB, believing
+  there was no limit. A lower default could refuse calls that work today
+  (inline base64 arguments, say), and the size applies only to bodies that
+  are read, which with `Auth` means a verified client. An app that wants
+  less sets it. The go-sdk's own limit is turned off, so there is one.
+- **The deadline is new behavior.** A body that takes longer than 10 s to
+  arrive used to succeed and now fails, unless the app raises or turns off
+  `BodyReadTimeout`.
+- **No deadline support.** A `ResponseWriter` without it (a test recorder,
+  or middleware that hides the server's and has no `Unwrap`) is served
+  without the deadline. The size limit still applies.
+
+Rejected alternatives:
+
+- **Read the whole body before the token check.** It would make the
+  deadline simple, and let anyone on the internet make the server buffer
+  4 MiB per request.
+- **A 408 for a late body.** The go-sdk reads the body and picks the
+  status. Reading it here first, only to change a 400 into a 408, would
+  buffer every body twice.

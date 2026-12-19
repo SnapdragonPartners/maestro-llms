@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -65,6 +66,20 @@ type Options struct {
 	// addresses. An entry with a port, scheme, path or wildcard is an error
 	// from New.
 	AllowedHosts []string
+	// MaxBodyBytes bounds how much of a request body is read, for Handler
+	// and MetadataHandler (which reads none itself); a longer body sent to
+	// Handler gets 413. Zero is 4 MiB. Negative is no bound, for an app that
+	// bounds bodies itself.
+	MaxBodyBytes int64
+	// BodyReadTimeout bounds how long a request body may take to arrive,
+	// for Handler and MetadataHandler. It does not bound the tool call:
+	// once the body has been read, the deadline is cleared. It replaces
+	// http.Server.ReadTimeout for these requests; the app still sets
+	// ReadHeaderTimeout itself. Middleware that wraps the ResponseWriter
+	// needs an Unwrap method (see http.ResponseController), or no deadline
+	// is set. Zero is 10 seconds. Negative sets no deadline and leaves the
+	// server's own.
+	BodyReadTimeout time.Duration
 }
 
 // Annotations are a tool's behavior hints for clients, which may use them
@@ -100,6 +115,7 @@ type Server struct {
 	hosts    *hostCheck  // nil: the go-sdk's loopback check
 	onError  func(context.Context, error)
 	metaPath string
+	body     bodyBounds
 }
 
 // New checks every tool and builds a server. It returns an error joining one
@@ -109,7 +125,7 @@ type Server struct {
 // empty (served as {"type":"object"}) or a JSON object with top-level type
 // "object" that the MCP SDK registers without complaint.
 func New(tools []toolloop.Tool, opts Options) (*Server, error) {
-	s := &Server{onError: opts.OnError}
+	s := &Server{onError: opts.OnError, body: newBodyBounds(&opts)}
 	if opts.Auth != nil {
 		ac, err := newAuthConfig(opts.Auth)
 		if err != nil {
@@ -276,8 +292,9 @@ func (s *Server) report(ctx context.Context, err error) {
 }
 
 // Handler is the Streamable HTTP endpoint (stateless, JSON responses),
-// behind the Host check (Options.AllowedHosts) and, when Options.Auth is
-// set, the bearer-token checks. The app mounts it at the path of
+// behind the body bounds (Options.MaxBodyBytes, Options.BodyReadTimeout),
+// the Host check (Options.AllowedHosts) and, when Options.Auth is set, the
+// bearer-token checks. The app mounts it at the path of
 // Auth.Resource.
 func (s *Server) Handler() http.Handler {
 	h := http.Handler(mcp.NewStreamableHTTPHandler(
@@ -288,15 +305,17 @@ func (s *Server) Handler() http.Handler {
 			// This package's check replaces the SDK's, which can't be
 			// given extra hosts.
 			DisableLocalhostProtection: s.hosts != nil,
+			// s.body applies the limit, or the app turned it off.
+			MaxRequestBodyBytes: -1,
 		},
 	))
 	if s.auth != nil {
 		h = s.requireToken(h)
 	}
 	if s.hosts != nil {
-		h = s.hosts.wrap(h) // outermost: a wrong Host never reaches the verifier
+		h = s.hosts.wrap(h) // before auth: a wrong Host never reaches the verifier
 	}
-	return h
+	return s.body.wrap(h)
 }
 
 // ServeStdio serves over the process's stdin and stdout until ctx ends or

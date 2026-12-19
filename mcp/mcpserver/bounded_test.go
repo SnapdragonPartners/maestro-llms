@@ -572,6 +572,35 @@ func TestBoundedErrorInspectedOnce(t *testing.T) {
 	}
 }
 
+// TestBoundedWrappedRejection: a verifier around a bounded one can still
+// turn its server error into a rejection.
+func TestBoundedWrappedRejection(t *testing.T) {
+	inner := BoundedVerifier(func(context.Context, string) (TokenInfo, error) {
+		return TokenInfo{}, errors.New("database down")
+	}, BoundOptions{})
+	for want, wrap := range map[int]func(error) error{
+		http.StatusUnauthorized:        func(err error) error { return errors.Join(ErrInvalidToken, err) },
+		http.StatusInternalServerError: func(err error) error { return fmt.Errorf("outer: %w", err) },
+	} {
+		a := validAuth()
+		a.Verifier = func(ctx context.Context, token string, r *http.Request) (TokenInfo, error) {
+			_, err := inner(ctx, token, r)
+			return TokenInfo{}, wrap(err)
+		}
+		s, err := New(nil, Options{Auth: a})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp", http.NoBody)
+		req.Header.Set("Authorization", "Bearer t")
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != want || (rec.Header().Get("WWW-Authenticate") != "") != (want == http.StatusUnauthorized) {
+			t.Errorf("status %d, challenge %q, want %d", rec.Code, rec.Header().Get("WWW-Authenticate"), want)
+		}
+	}
+}
+
 // TestBoundedOverHTTP: the outcomes reach the client as 401 and 500, the
 // latter reported to OnError, and a nil lookup is refused by New.
 func TestBoundedOverHTTP(t *testing.T) {

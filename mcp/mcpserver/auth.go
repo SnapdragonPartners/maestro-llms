@@ -296,8 +296,10 @@ func (s *Server) requireToken(next http.Handler) http.Handler {
 		}
 		info, err := c.verifier(r.Context(), token, r)
 		if err != nil {
-			var decided *lookupError // a BoundedVerifier has classified it
-			if !errors.As(err, &decided) && errors.Is(err, ErrInvalidToken) {
+			// A BoundedVerifier has classified its error. Only as it came:
+			// a verifier that wraps one may mean something else by it.
+			_, classified := err.(*lookupError) //nolint:errorlint // see above
+			if !classified && errors.Is(err, ErrInvalidToken) {
 				c.challenge(w, http.StatusUnauthorized, "invalid_token", "invalid token")
 				return
 			}

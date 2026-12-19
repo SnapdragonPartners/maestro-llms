@@ -64,6 +64,18 @@ func (e *RejectedError) Error() string { return "mcpserver: token rejected: " + 
 
 func (*RejectedError) Unwrap() error { return ErrInvalidToken }
 
+// lookupError is a lookup's error already found to be the server's fault, and
+// its text. Requests share it, so neither is worked out again from err.
+// OnError can still unwrap it.
+type lookupError struct {
+	err  error
+	text string
+}
+
+func (e *lookupError) Error() string { return e.text }
+
+func (e *lookupError) Unwrap() error { return e.err }
+
 // BoundOptions configure BoundedVerifier. A zero field takes its default,
 // and so does a negative one unless its comment says otherwise.
 type BoundOptions struct {
@@ -178,7 +190,7 @@ type bounded struct {
 // outcome is an answer about a token: one of panicked, rejection and err, or
 // info when none is set.
 type outcome struct {
-	err       error          // the server's fault: the lookup's error as it is
+	err       error          // the server's fault
 	rejection *RejectedError // the token's fault
 	panicked  string         // describes the lookup's panic
 	info      TokenInfo
@@ -317,7 +329,7 @@ func (b *bounded) resolve(ctx context.Context, key tokenKey, token string) outco
 		b.forget(key, rej.Reason)
 		return outcome{rejection: rej}
 	}
-	return outcome{err: err}
+	return outcome{err: &lookupError{err: err, text: err.Error()}}
 }
 
 // accept remembers a token whose lookup started at start: the answer may be

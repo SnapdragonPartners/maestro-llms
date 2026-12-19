@@ -76,7 +76,9 @@ type TokenLookup func(ctx context.Context, token string) (TokenInfo, error)
    and describing its panic can run the app's own methods (`Is`, `As`,
    `Error`), which can panic or contradict themselves. All of it happens
    once, on the shared lookup's goroutine, behind the recovery. The requests
-   waiting for it get a plain result. An error is the token's fault only if
+   waiting for it get a plain result: a server error reaches them already
+   classified and with its text worked out, and `mcpserver` inspects it no
+   further (`OnError` can still unwrap it). An error is the token's fault only if
    `errors.Is` finds `ErrInvalidToken`.
 
 Tokens are kept only as SHA-256 hashes. Each table holds at most 4,096

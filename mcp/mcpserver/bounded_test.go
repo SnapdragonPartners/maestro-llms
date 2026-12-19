@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strings"
 	"sync"
@@ -428,7 +429,7 @@ func (asError) As(target any) bool {
 // token's fault, whatever its As method says.
 func TestBoundedServerErrorStaysOne(t *testing.T) {
 	v := BoundedVerifier(func(context.Context, string) (TokenInfo, error) { return TokenInfo{}, asError{} }, BoundOptions{})
-	if _, err := v(t.Context(), "a", nil); err != error(asError{}) { //nolint:errorlint // the same error, not one like it
+	if _, err := v(t.Context(), "a", nil); errors.Is(err, ErrInvalidToken) || !errors.Is(err, asError{}) {
 		t.Errorf("err = %v, want the lookup's own", err)
 	}
 }
@@ -512,6 +513,63 @@ func TestBoundedMemory(t *testing.T) {
 			t.Errorf("%d accepted, %d rejected, want at most %d", len(b.accepted), len(b.rejected), maxRemembered)
 		}
 	})
+}
+
+// fickleError is a server error the first time it is asked, and then calls
+// again, whose result is the second answer.
+type fickleError struct {
+	again func() bool
+	asked atomic.Int32
+	told  atomic.Int32
+}
+
+func (e *fickleError) Is(target error) bool {
+	if target != ErrInvalidToken { //nolint:errorlint // an Is method compares
+		return false
+	}
+	return e.asked.Add(1) > 1 && e.again()
+}
+
+func (e *fickleError) Error() string {
+	if e.told.Add(1) > 1 {
+		return "changed"
+	}
+	return "database down"
+}
+
+// TestBoundedErrorInspectedOnce: past the lookup's goroutine, nothing in the
+// package asks its error anything, so it can't turn a 500 into a 401, panic
+// with the token, or change its text.
+func TestBoundedErrorInspectedOnce(t *testing.T) {
+	for name, again := range map[string]func() bool{
+		"changes its mind": func() bool { return true },
+		"panics":           func() bool { panic("top-secret") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			lookupErr := &fickleError{again: again}
+			var reported error
+			a := validAuth()
+			a.Verifier = BoundedVerifier(func(context.Context, string) (TokenInfo, error) { return TokenInfo{}, lookupErr }, BoundOptions{})
+			s, err := New(nil, Options{Auth: a, OnError: func(_ context.Context, err error) { reported = err }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp", http.NoBody)
+			req.Header.Set("Authorization", "Bearer top-secret")
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusInternalServerError {
+				t.Errorf("status %d, want 500", rec.Code)
+			}
+			if reported == nil || !strings.HasSuffix(reported.Error(), "database down") {
+				t.Errorf("reported %v, want the lookup's text", reported)
+			}
+			var got *fickleError
+			if !errors.As(reported, &got) {
+				t.Errorf("reported %T doesn't unwrap to the lookup's error", reported)
+			}
+		})
+	}
 }
 
 // TestBoundedOverHTTP: the outcomes reach the client as 401 and 500, the

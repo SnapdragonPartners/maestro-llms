@@ -296,7 +296,8 @@ func (s *Server) requireToken(next http.Handler) http.Handler {
 		}
 		info, err := c.verifier(r.Context(), token, r)
 		if err != nil {
-			if errors.Is(err, ErrInvalidToken) {
+			var decided *lookupError // a BoundedVerifier has classified it
+			if !errors.As(err, &decided) && errors.Is(err, ErrInvalidToken) {
 				c.challenge(w, http.StatusUnauthorized, "invalid_token", "invalid token")
 				return
 			}

@@ -70,10 +70,14 @@ type TokenLookup func(ctx context.Context, token string) (TokenInfo, error)
 7. **A panic in the lookup** is raised again in each waiting request's
    goroutine, where net/http recovers it, as it does for a plain
    `TokenVerifier`. On the lookup's own goroutine it would end the process.
-   This covers inspecting the lookup's error too, which can run the app's
-   `Is` and `As` methods. net/http logs the panic, so its text carries the
-   stack and the value's type, but the value itself only for a Go runtime
-   error: any other might quote the token.
+   Its text carries the type of the panic's value and the stack, never the
+   value: net/http logs it, and the value might quote the token.
+8. **One place handles what the lookup hands back.** Classifying its error
+   and describing its panic can run the app's own methods (`Is`, `As`,
+   `Error`), which can panic or contradict themselves. All of it happens
+   once, on the shared lookup's goroutine, behind the recovery. The requests
+   waiting for it get a plain result. An error is the token's fault only if
+   `errors.Is` finds `ErrInvalidToken`.
 
 Tokens are kept only as SHA-256 hashes. Each table holds at most 4,096
 entries; a full one drops its expired entries, then an arbitrary one.
@@ -93,12 +97,17 @@ entries; a full one drops its expired entries, then an arbitrary one.
   say) still becomes known. Only the app's own issuer can produce one, and
   its lookups are still merged.
 - With `AcceptedTTL` unset, every request costs a lookup.
-- `golang.org/x/sync` and `golang.org/x/time` become direct dependencies of
-  the `mcp` module. Both were already in its graph through the go-sdk.
+- `golang.org/x/time` becomes a direct dependency of the `mcp` module. It was
+  already in its graph through the go-sdk.
 
 Rejected alternatives:
 
 - **One limit on every lookup**, as #216 describes. See the context.
+- **`golang.org/x/sync/singleflight`**, which gateway-mcp uses. Its `DoChan`
+  keeps a channel for every caller until the lookup returns, so requests
+  joining a stuck lookup grow memory even after they leave, and it rethrows
+  a panic on a goroutine of its own. Here the callers share one channel, and
+  whether to look up, join or refuse is decided under one lock.
 - **Cache accepted tokens by default.** It would make delayed revocation
   something an app has to notice and turn off.
 - **Wait for a slot instead of failing.** A flood would then hold

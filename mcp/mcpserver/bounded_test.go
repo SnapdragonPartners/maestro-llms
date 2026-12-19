@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -184,7 +185,7 @@ func TestBoundedTokenSize(t *testing.T) {
 func TestBoundedFlood(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := accepting("old", "new")
-		v := BoundedVerifier(f.lookup, BoundOptions{LookupBurst: 3, LookupEvery: time.Second})
+		v := BoundedVerifier(f.lookup, BoundOptions{LookupBurst: 3, LookupEvery: time.Second, MaxConcurrent: 1})
 		want(t, v, "old", accepted)
 		want(t, v, "x1", rejected)
 		want(t, v, "x2", rejected)
@@ -382,9 +383,13 @@ func TestBoundedPanic(t *testing.T) {
 	}{
 		{"string", "a string", func(context.Context, string) (TokenInfo, error) { panic("bad token top-secret") }},
 		{"error", "a *errors.errorString", func(context.Context, string) (TokenInfo, error) { panic(errors.New("top-secret")) }},
-		{"runtime error", "index out of range", func(_ context.Context, token string) (TokenInfo, error) {
+		{"runtime error", "a runtime.boundsError", func(_ context.Context, token string) (TokenInfo, error) {
 			return TokenInfo{Subject: strings.Split(token, ".")[1]}, nil
 		}},
+		{"nil runtime error", "a *runtime.TypeAssertionError", func(context.Context, string) (TokenInfo, error) {
+			panic((*runtime.TypeAssertionError)(nil)) // its Error method panics
+		}},
+		{"goexit", "a <nil>", func(context.Context, string) (TokenInfo, error) { runtime.Goexit(); return TokenInfo{}, nil }},
 		{"error inspection", "a string", func(context.Context, string) (TokenInfo, error) { return TokenInfo{}, badError{} }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -393,7 +398,7 @@ func TestBoundedPanic(t *testing.T) {
 				func() {
 					defer func() {
 						got := fmt.Sprint(recover())
-						if !strings.Contains(got, tt.says) || !strings.Contains(got, "bounded_test.go") {
+						if !strings.Contains(got, tt.says) || !strings.Contains(got, "goroutine ") {
 							t.Errorf("recovered %.200s, want %q and the stack", got, tt.says)
 						}
 						if strings.Contains(got, "top-secret") {
@@ -404,6 +409,69 @@ func TestBoundedPanic(t *testing.T) {
 				}()
 			}
 		})
+	}
+}
+
+// asError is a server error whose As claims to be a rejection.
+type asError struct{}
+
+func (asError) Error() string { return "database down" }
+func (asError) As(target any) bool {
+	if rej, ok := target.(**RejectedError); ok {
+		*rej = &RejectedError{Reason: "not really"}
+		return true
+	}
+	return false
+}
+
+// TestBoundedServerErrorStaysOne: only ErrInvalidToken makes an error the
+// token's fault, whatever its As method says.
+func TestBoundedServerErrorStaysOne(t *testing.T) {
+	v := BoundedVerifier(func(context.Context, string) (TokenInfo, error) { return TokenInfo{}, asError{} }, BoundOptions{})
+	if _, err := v(t.Context(), "a", nil); err != error(asError{}) { //nolint:errorlint // the same error, not one like it
+		t.Errorf("err = %v, want the lookup's own", err)
+	}
+}
+
+// TestBoundedLateAnswerByTheClock: the deadline is the clock's, even if the
+// context hasn't noticed it yet.
+func TestBoundedLateAnswerByTheClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := accepting("a")
+		b := &bounded{accepted: map[tokenKey]acceptedToken{}, opts: BoundOptions{LookupTimeout: time.Second}}
+		b.lookup = func(_ context.Context, token string) (TokenInfo, error) {
+			time.Sleep(time.Second) // exactly the deadline: whether ctx has ended is a race
+			return f.good[token], nil
+		}
+		if out := b.resolve(t.Context(), tokenKey{}, "a"); !errors.Is(out.err, context.DeadlineExceeded) || len(b.accepted) != 0 {
+			t.Errorf("outcome %+v, remembered %d, want a timeout and nothing remembered", out, len(b.accepted))
+		}
+	})
+}
+
+// TestBoundedStuckLookup: requests that join a lookup that never returns
+// leave nothing behind when they give up.
+func TestBoundedStuckLookup(t *testing.T) {
+	stuck := make(chan struct{})
+	defer close(stuck)
+	v := BoundedVerifier(func(context.Context, string) (TokenInfo, error) { <-stuck; return TokenInfo{}, ErrInvalidToken }, BoundOptions{})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := v(ctx, "a", nil); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	heap := func() uint64 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	before := heap()
+	for range 50_000 {
+		_, _ = v(ctx, "a", nil)
+	}
+	if after := heap(); after > before+1<<20 {
+		t.Errorf("%d bytes kept after 50,000 requests left", after-before)
 	}
 }
 
@@ -431,7 +499,7 @@ func TestBoundedMemory(t *testing.T) {
 		}
 		time.Sleep(time.Minute)
 		b.accept(key(maxRemembered), &TokenInfo{Expiration: time.Now().Add(time.Hour)}, time.Now())
-		if len(b.accepted) != 2 || !b.isKnown(key(0)) {
+		if _, ok := b.accepted[key(0)]; len(b.accepted) != 2 || !ok {
 			t.Errorf("%d accepted tokens, want the 2 live ones", len(b.accepted))
 		}
 		for i := range maxRemembered + 10 {

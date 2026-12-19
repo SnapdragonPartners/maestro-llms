@@ -6,12 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"runtime"
 	"runtime/debug"
 	"sync"
 	"time"
 
-	"golang.org/x/sync/singleflight"
 	"golang.org/x/time/rate"
 )
 
@@ -48,7 +46,8 @@ var ErrVerifierBusy = errors.New("mcpserver: token lookup limits are full")
 // other is the server's), but gets no request: its result is shared between
 // requests that carry the same token. It should honor ctx: requests stop
 // waiting when ctx ends, but one that runs on keeps its place in the limits,
-// and its late answer is discarded.
+// and its late answer is discarded. It must not change the TokenInfo's slices
+// or map after returning it.
 type TokenLookup func(ctx context.Context, token string) (TokenInfo, error)
 
 // RejectedError is a token's rejection. It wraps ErrInvalidToken. A
@@ -124,6 +123,7 @@ func BoundedVerifier(lookup TokenLookup, opts BoundOptions) TokenVerifier {
 		slots:    make(chan struct{}, opts.MaxConcurrent),
 		accepted: make(map[tokenKey]acceptedToken),
 		rejected: make(map[tokenKey]rejectedToken),
+		flights:  make(map[tokenKey]*flight),
 	}
 	return b.verify
 }
@@ -170,105 +170,144 @@ type bounded struct {
 	slots    chan struct{}
 	accepted map[tokenKey]acceptedToken
 	rejected map[tokenKey]rejectedToken
-	flights  singleflight.Group
+	flights  map[tokenKey]*flight
 	opts     BoundOptions
-	mu       sync.Mutex // guards accepted and rejected
+	mu       sync.Mutex // guards the maps
 }
 
-// outcome is a lookup's result, shared by every caller of its flight.
+// outcome is an answer about a token: one of panicked, rejection and err, or
+// info when none is set.
 type outcome struct {
-	err      error
-	panicked string // the panic and its stack
-	info     TokenInfo
+	err       error          // the server's fault: the lookup's error as it is
+	rejection *RejectedError // the token's fault
+	panicked  string         // describes the lookup's panic
+	info      TokenInfo
+}
+
+// flight is one running lookup. Requests with its token wait for done and
+// then read out; one that stops waiting leaves nothing behind.
+type flight struct {
+	done chan struct{}
+	out  outcome
 }
 
 func (b *bounded) verify(ctx context.Context, token string, _ *http.Request) (TokenInfo, error) {
 	if len(token) > b.opts.MaxTokenBytes {
 		return TokenInfo{}, b.reject(ctx, &RejectedError{Reason: reasonTooLong})
 	}
-	key := tokenKey(sha256.Sum256([]byte(token)))
-	out, ok := b.remembered(key)
-	if !ok {
-		ch := b.flights.DoChan(string(key[:]), func() (any, error) {
-			return b.flight(context.WithoutCancel(ctx), key, token), nil
-		})
-		wait, cancel := context.WithTimeout(ctx, b.opts.LookupTimeout)
-		defer cancel()
-		select {
-		case <-wait.Done():
-			return TokenInfo{}, fmt.Errorf("mcpserver: token lookup: %w", context.Cause(wait))
-		case res := <-ch:
-			out, _ = res.Val.(*outcome)
-		}
-	}
-	if out.panicked != "" {
+	out := b.answer(ctx, token)
+	switch {
+	case out.panicked != "":
 		panic(out.panicked) // in the request's goroutine, where net/http recovers it
+	case out.rejection != nil:
+		return TokenInfo{}, b.reject(ctx, out.rejection)
+	case out.err != nil:
+		return TokenInfo{}, out.err
 	}
-	var rej *RejectedError
-	if errors.As(out.err, &rej) && rej != nil {
-		return TokenInfo{}, b.reject(ctx, rej)
-	}
-	return out.info, out.err
+	return out.info, nil
 }
 
 func (b *bounded) reject(ctx context.Context, rej *RejectedError) error {
 	if b.opts.OnReject != nil {
-		own := *rej // rej is shared with the flight's other callers
+		own := *rej // rej is shared with the lookup's other callers
 		b.opts.OnReject(ctx, &own)
 	}
 	return rej
 }
 
-// flight runs resolve and carries a panic back to the callers: on the
-// flight's own goroutine it would end the process.
-func (b *bounded) flight(ctx context.Context, key tokenKey, token string) (out *outcome) {
-	defer func() {
-		if r := recover(); r != nil {
-			out = &outcome{panicked: panicText(r)}
-		}
-	}()
-	return b.resolve(ctx, key, token)
-}
-
-// panicText describes a panic and where it happened. Its value is quoted
-// only when it is the runtime's own (a nil dereference, say): net/http logs
-// the text, and any other value might hold the token.
-func panicText(r any) string {
-	what := fmt.Sprintf("a %T", r)
-	if re, ok := r.(runtime.Error); ok {
-		what = re.Error()
-	}
-	return fmt.Sprintf("mcpserver: token lookup panicked with %s\n\n%s", what, debug.Stack())
-}
-
-// resolve is the work of one flight: look again at what is remembered (an earlier flight
-// may have just ended), take the limits, look the token up and remember the
-// answer. ctx carries no caller's cancellation.
-func (b *bounded) resolve(ctx context.Context, key tokenKey, token string) *outcome {
-	if out, ok := b.remembered(key); ok {
+// answer answers from memory, or waits for the token's lookup, at most
+// LookupTimeout.
+func (b *bounded) answer(ctx context.Context, token string) outcome {
+	f, out := b.join(ctx, token)
+	if f == nil {
 		return out
 	}
-	if !b.isKnown(key) {
+	wait, cancel := context.WithTimeout(ctx, b.opts.LookupTimeout)
+	defer cancel()
+	select {
+	case <-f.done:
+		return f.out
+	case <-wait.Done():
+		return outcome{err: fmt.Errorf("mcpserver: token lookup: %w", context.Cause(wait))}
+	}
+}
+
+// join returns the token's running lookup, starting one if there is none and
+// the limits allow it. If no lookup is needed or allowed the flight is nil,
+// and the outcome is the answer.
+func (b *bounded) join(ctx context.Context, token string) (*flight, outcome) {
+	key := tokenKey(sha256.Sum256([]byte(token)))
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	known := false
+	if a, ok := b.accepted[key]; ok {
+		if now.Before(a.fresh) {
+			return nil, outcome{info: a.info}
+		}
+		known = now.Before(a.known)
+	}
+	if r, ok := b.rejected[key]; ok && now.Before(r.until) {
+		return nil, outcome{rejection: &RejectedError{Reason: r.reason, Cached: true}}
+	}
+	if f, ok := b.flights[key]; ok {
+		return f, outcome{}
+	}
+	release := func() {}
+	if !known {
 		select {
 		case b.slots <- struct{}{}:
-			defer func() { <-b.slots }()
+			release = func() { <-b.slots }
 		default:
-			return &outcome{err: ErrVerifierBusy}
+			return nil, outcome{err: ErrVerifierBusy}
 		}
 		if !b.limiter.Allow() {
-			return &outcome{err: ErrVerifierBusy}
+			release()
+			return nil, outcome{err: ErrVerifierBusy}
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, b.opts.LookupTimeout)
-	defer cancel()
+	f := &flight{done: make(chan struct{})}
+	b.flights[key] = f
+	go b.fly(context.WithoutCancel(ctx), f, key, token, release)
+	return f, outcome{}
+}
+
+// fly runs a flight to its end, however the lookup ends: by returning, by a
+// panic, or by runtime.Goexit. It is the only place that touches what the
+// app's lookup returned or panicked with, because that may run the app's own
+// code (an error's Is, As and Error methods), which may panic too.
+func (b *bounded) fly(ctx context.Context, f *flight, key tokenKey, token string, release func()) {
+	returned := false
+	defer func() {
+		r := recover()
+		if !returned {
+			// The value is not quoted, or its methods called: net/http logs
+			// this text, and the value might hold the token.
+			f.out = outcome{panicked: fmt.Sprintf("mcpserver: token lookup panicked with a %T\n\n%s", r, debug.Stack())}
+		}
+		release()
+		b.mu.Lock()
+		delete(b.flights, key)
+		b.mu.Unlock()
+		close(f.done)
+	}()
+	f.out = b.resolve(ctx, key, token)
+	returned = true
+}
+
+// resolve looks the token up and remembers the answer.
+func (b *bounded) resolve(ctx context.Context, key tokenKey, token string) outcome {
 	start := time.Now()
+	deadline := start.Add(b.opts.LookupTimeout)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	info, err := b.lookup(ctx, token)
 	switch {
-	case ctx.Err() != nil: // too late to act on, whatever it says
-		return &outcome{err: fmt.Errorf("mcpserver: token lookup: %w", ctx.Err())}
+	case !time.Now().Before(deadline): // too late to act on; ctx.Err can lag behind the clock
+		return outcome{err: fmt.Errorf("mcpserver: token lookup: %w", context.DeadlineExceeded)}
 	case err == nil:
 		b.accept(key, &info, start)
-		return &outcome{info: info}
+		return outcome{info: info}
 	case errors.Is(err, ErrInvalidToken):
 		rej := &RejectedError{Reason: reasonRejected}
 		var given *RejectedError
@@ -276,31 +315,9 @@ func (b *bounded) resolve(ctx context.Context, key tokenKey, token string) *outc
 			rej.Reason = given.Reason
 		}
 		b.forget(key, rej.Reason)
-		return &outcome{err: rej}
+		return outcome{rejection: rej}
 	}
-	return &outcome{err: err}
-}
-
-// remembered returns the answer for key if it can be given without a lookup.
-func (b *bounded) remembered(key tokenKey) (*outcome, bool) {
-	now := time.Now()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if a, ok := b.accepted[key]; ok && now.Before(a.fresh) {
-		return &outcome{info: a.info}, true
-	}
-	if r, ok := b.rejected[key]; ok && now.Before(r.until) {
-		return &outcome{err: &RejectedError{Reason: r.reason, Cached: true}}, true
-	}
-	return nil, false
-}
-
-// isKnown reports a token accepted before and not expired since.
-func (b *bounded) isKnown(key tokenKey) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	a, ok := b.accepted[key]
-	return ok && time.Now().Before(a.known)
+	return outcome{err: err}
 }
 
 // accept remembers a token whose lookup started at start: the answer may be

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -131,6 +132,13 @@ func TestInTxMarksOpTimeoutBeforeCommit(t *testing.T) {
 		// Even when the attempt's own timer fired during it: Unknown wins.
 		{name: "commit outlasts the timer", conn: &stallConn{commitStall: 2 * fakeOpTimeout, commitErr: errors.New("ack lost")},
 			fn: ok, unknown: true, commits: 1},
+		// pgx sends COMMIT under the attempt's context, so a sent COMMIT can
+		// fail with the expiry itself. That must not read as "not sent": a
+		// retry after a COMMIT that landed would hold a second lease.
+		{name: "sent commit fails with the expiry", conn: &stallConn{
+			commitStall: 2 * fakeOpTimeout,
+			commitErr:   fmt.Errorf("timeout: %w", context.DeadlineExceeded),
+		}, fn: ok, unknown: true, commits: 1},
 		{name: "refused at begin", conn: &stallConn{step: "begin", err: errors.New("connection refused")}, fn: ok},
 		{name: "failed query", conn: &stallConn{}, fn: func(context.Context, Tx) error {
 			return sqlStateErr("42P01")

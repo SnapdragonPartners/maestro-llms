@@ -317,19 +317,104 @@ func TestBoundedOnReject(t *testing.T) {
 	}
 }
 
-// TestBoundedPanic: a panicking lookup panics in the caller, not on a
-// goroutine of its own, and gives its slot back.
+// TestBoundedTTLCountsFromLookupStart: the answer may be as old as the start
+// of its lookup, so a slow lookup doesn't extend a revoked token's life.
+func TestBoundedTTLCountsFromLookupStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var revoked atomic.Bool
+		v := BoundedVerifier(func(context.Context, string) (TokenInfo, error) {
+			if revoked.Load() {
+				return TokenInfo{}, ErrInvalidToken
+			}
+			time.Sleep(2 * time.Second) // the grant has been read; the answer is slow
+			return TokenInfo{Subject: "a", Expiration: time.Now().Add(time.Hour)}, nil
+		}, BoundOptions{AcceptedTTL: 3 * time.Second})
+		want(t, v, "a", accepted)
+		revoked.Store(true)
+		time.Sleep(time.Second - time.Nanosecond)
+		want(t, v, "a", accepted)
+		time.Sleep(time.Nanosecond)
+		want(t, v, "a", rejected)
+	})
+}
+
+// TestBoundedLookupIgnoresContext: requests stop waiting at the timeout, the
+// late answer isn't used, and the lookup keeps its slot until it returns.
+func TestBoundedLookupIgnoresContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		v := BoundedVerifier(func(context.Context, string) (TokenInfo, error) {
+			if calls.Add(1) == 1 {
+				time.Sleep(3 * time.Second)
+			}
+			return TokenInfo{Subject: "a", Expiration: time.Now().Add(time.Hour)}, nil
+		}, BoundOptions{LookupTimeout: time.Second, MaxConcurrent: 1, AcceptedTTL: time.Hour})
+		start := time.Now()
+		if _, err := v(t.Context(), "a", nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want the timeout", err)
+		}
+		if d := time.Since(start); d != time.Second {
+			t.Errorf("waited %v, want 1s", d)
+		}
+		want(t, v, "b", busy)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		want(t, v, "a", accepted)
+		if calls.Load() != 2 {
+			t.Errorf("lookups = %d, want 2: the late answer was remembered", calls.Load())
+		}
+	})
+}
+
+// badError panics when it is inspected.
+type badError struct{}
+
+func (badError) Error() string { return "bad" }
+func (badError) Is(error) bool { panic("inspecting top-secret") }
+
+// TestBoundedPanic: a panic anywhere in the shared lookup reaches the caller,
+// not a goroutine of its own, gives its slot back, and doesn't quote a value
+// that could hold the token.
 func TestBoundedPanic(t *testing.T) {
-	v := BoundedVerifier(func(context.Context, string) (TokenInfo, error) { panic("bug") }, BoundOptions{MaxConcurrent: 1})
-	for range 2 {
-		func() {
-			defer func() {
-				if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "bug") || !strings.Contains(fmt.Sprint(r), "TestBoundedPanic") {
-					t.Errorf("recovered %.80v, want the lookup's panic and stack", r)
-				}
-			}()
-			_, _ = v(t.Context(), "a", nil)
-		}()
+	for _, tt := range []struct {
+		name, says string
+		lookup     TokenLookup
+	}{
+		{"string", "a string", func(context.Context, string) (TokenInfo, error) { panic("bad token top-secret") }},
+		{"error", "a *errors.errorString", func(context.Context, string) (TokenInfo, error) { panic(errors.New("top-secret")) }},
+		{"runtime error", "index out of range", func(_ context.Context, token string) (TokenInfo, error) {
+			return TokenInfo{Subject: strings.Split(token, ".")[1]}, nil
+		}},
+		{"error inspection", "a string", func(context.Context, string) (TokenInfo, error) { return TokenInfo{}, badError{} }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			v := BoundedVerifier(tt.lookup, BoundOptions{MaxConcurrent: 1})
+			for range 2 {
+				func() {
+					defer func() {
+						got := fmt.Sprint(recover())
+						if !strings.Contains(got, tt.says) || !strings.Contains(got, "bounded_test.go") {
+							t.Errorf("recovered %.200s, want %q and the stack", got, tt.says)
+						}
+						if strings.Contains(got, "top-secret") {
+							t.Errorf("the panic quotes the token: %.200s", got)
+						}
+					}()
+					_, _ = v(t.Context(), "top-secret", nil)
+				}()
+			}
+		})
+	}
+}
+
+// TestBoundedNilRejectedError: a typed nil is still a rejection.
+func TestBoundedNilRejectedError(t *testing.T) {
+	v := BoundedVerifier(func(context.Context, string) (TokenInfo, error) {
+		var rej *RejectedError
+		return TokenInfo{}, rej
+	}, BoundOptions{})
+	if _, err := v(t.Context(), "a", nil); !errors.Is(err, ErrInvalidToken) || !strings.Contains(err.Error(), reasonRejected) {
+		t.Errorf("err = %v, want a rejection", err)
 	}
 }
 
@@ -340,17 +425,17 @@ func TestBoundedMemory(t *testing.T) {
 		b := &bounded{accepted: map[tokenKey]acceptedToken{}, rejected: map[tokenKey]rejectedToken{}}
 		b.opts.RejectedTTL = time.Minute
 		key := func(i int) tokenKey { return tokenKey{byte(i), byte(i >> 8), byte(i >> 16)} }
-		b.accept(key(0), &TokenInfo{Expiration: time.Now().Add(time.Hour)})
+		b.accept(key(0), &TokenInfo{Expiration: time.Now().Add(time.Hour)}, time.Now())
 		for i := 1; i < maxRemembered; i++ {
-			b.accept(key(i), &TokenInfo{Expiration: time.Now().Add(time.Minute)})
+			b.accept(key(i), &TokenInfo{Expiration: time.Now().Add(time.Minute)}, time.Now())
 		}
 		time.Sleep(time.Minute)
-		b.accept(key(maxRemembered), &TokenInfo{Expiration: time.Now().Add(time.Hour)})
+		b.accept(key(maxRemembered), &TokenInfo{Expiration: time.Now().Add(time.Hour)}, time.Now())
 		if len(b.accepted) != 2 || !b.isKnown(key(0)) {
 			t.Errorf("%d accepted tokens, want the 2 live ones", len(b.accepted))
 		}
 		for i := range maxRemembered + 10 {
-			b.accept(key(i), &TokenInfo{Expiration: time.Now().Add(time.Hour)})
+			b.accept(key(i), &TokenInfo{Expiration: time.Now().Add(time.Hour)}, time.Now())
 		}
 		for i := range maxRemembered + 10 {
 			b.forget(key(-1-i), "")

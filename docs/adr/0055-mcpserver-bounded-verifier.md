@@ -40,7 +40,8 @@ type TokenLookup func(ctx context.Context, token string) (TokenInfo, error)
    (`AcceptedTTL` zero). Being known is not being accepted: it spares a
    token the limits, never the lookup. An app that prefers fewer lookups
    sets `AcceptedTTL`, which is then the longest a revoked token keeps
-   working, and never runs past the token's own expiry.
+   working, and never runs past the token's own expiry. It counts from when
+   the lookup started, since the answer may be that old.
 3. **Rejected tokens are remembered for `RejectedTTL`**, one minute by
    default, so repeating one costs nothing. Only an error wrapping
    `ErrInvalidToken` counts as a rejection. Any other error is the server's
@@ -50,8 +51,11 @@ type TokenLookup func(ctx context.Context, token string) (TokenInfo, error)
 4. **Limits fail fast.** A lookup refused by the rate (20 at once, then 10
    a second) or by the number in flight (8) returns `ErrVerifierBusy`,
    which `mcpserver` answers with a 500 and reports to `OnError`. A 401
-   would tell a client to throw away a token that may be good. A lookup is
-   cut off after 5 seconds, and a token over 4 KiB is rejected without one.
+   would tell a client to throw away a token that may be good. A token over
+   4 KiB is rejected without a lookup. A lookup gets 5 seconds, and no
+   request waits longer than that for one, even if it ignores its context.
+   Its late answer is then discarded, and it keeps its slot, and its token's
+   single lookup, until it returns, so stuck lookups can't pile up.
 5. **Simultaneous requests with one token share a lookup.** It runs without
    any caller's cancellation, so one caller leaving doesn't fail the
    others, and a caller that leaves returns at once. Because the result is
@@ -66,6 +70,10 @@ type TokenLookup func(ctx context.Context, token string) (TokenInfo, error)
 7. **A panic in the lookup** is raised again in each waiting request's
    goroutine, where net/http recovers it, as it does for a plain
    `TokenVerifier`. On the lookup's own goroutine it would end the process.
+   This covers inspecting the lookup's error too, which can run the app's
+   `Is` and `As` methods. net/http logs the panic, so its text carries the
+   stack and the value's type, but the value itself only for a Go runtime
+   error: any other might quote the token.
 
 Tokens are kept only as SHA-256 hashes. Each table holds at most 4,096
 entries; a full one drops its expired entries, then an arbitrary one.

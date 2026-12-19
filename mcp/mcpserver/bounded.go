@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -45,7 +46,9 @@ var ErrVerifierBusy = errors.New("mcpserver: token lookup limits are full")
 // TokenLookup checks a token and returns what it asserts, like a
 // TokenVerifier (an error wrapping ErrInvalidToken is the token's fault, any
 // other is the server's), but gets no request: its result is shared between
-// requests that carry the same token. It should honor ctx.
+// requests that carry the same token. It should honor ctx: requests stop
+// waiting when ctx ends, but one that runs on keeps its place in the limits,
+// and its late answer is discarded.
 type TokenLookup func(ctx context.Context, token string) (TokenInfo, error)
 
 // RejectedError is a token's rejection. It wraps ErrInvalidToken. A
@@ -69,15 +72,17 @@ type BoundOptions struct {
 	// called concurrently. Anyone can cause one, so an app that logs them
 	// should limit how often. Optional.
 	OnReject func(ctx context.Context, rejected *RejectedError)
-	// AcceptedTTL is how long an accepted token is served from memory, never
-	// past its Expiration, and so how long a revoked one can keep working.
+	// AcceptedTTL is how long an accepted token is served from memory,
+	// counted from when its lookup started and never past its Expiration,
+	// and so how long a revoked one can keep working.
 	// Zero or negative looks the token up on every request, so a revocation
 	// takes effect at once.
 	AcceptedTTL time.Duration
 	// RejectedTTL is how long a rejected token is answered from memory.
 	// Default 1 minute; negative doesn't remember rejected tokens.
 	RejectedTTL time.Duration
-	// LookupTimeout bounds one lookup. Default 5 seconds.
+	// LookupTimeout bounds one lookup, and how long a request waits for one,
+	// even if the lookup ignores its context. Default 5 seconds.
 	LookupTimeout time.Duration
 	// LookupEvery and LookupBurst limit lookups of tokens this verifier
 	// hasn't accepted before: LookupBurst at once, then one per LookupEvery.
@@ -185,11 +190,13 @@ func (b *bounded) verify(ctx context.Context, token string, _ *http.Request) (To
 	out, ok := b.remembered(key)
 	if !ok {
 		ch := b.flights.DoChan(string(key[:]), func() (any, error) {
-			return b.resolve(context.WithoutCancel(ctx), key, token), nil
+			return b.flight(context.WithoutCancel(ctx), key, token), nil
 		})
+		wait, cancel := context.WithTimeout(ctx, b.opts.LookupTimeout)
+		defer cancel()
 		select {
-		case <-ctx.Done():
-			return TokenInfo{}, fmt.Errorf("mcpserver: token lookup: %w", context.Cause(ctx))
+		case <-wait.Done():
+			return TokenInfo{}, fmt.Errorf("mcpserver: token lookup: %w", context.Cause(wait))
 		case res := <-ch:
 			out, _ = res.Val.(*outcome)
 		}
@@ -198,7 +205,7 @@ func (b *bounded) verify(ctx context.Context, token string, _ *http.Request) (To
 		panic(out.panicked) // in the request's goroutine, where net/http recovers it
 	}
 	var rej *RejectedError
-	if errors.As(out.err, &rej) {
+	if errors.As(out.err, &rej) && rej != nil {
 		return TokenInfo{}, b.reject(ctx, rej)
 	}
 	return out.info, out.err
@@ -212,7 +219,29 @@ func (b *bounded) reject(ctx context.Context, rej *RejectedError) error {
 	return rej
 }
 
-// resolve is one flight: look again at what is remembered (an earlier flight
+// flight runs resolve and carries a panic back to the callers: on the
+// flight's own goroutine it would end the process.
+func (b *bounded) flight(ctx context.Context, key tokenKey, token string) (out *outcome) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = &outcome{panicked: panicText(r)}
+		}
+	}()
+	return b.resolve(ctx, key, token)
+}
+
+// panicText describes a panic and where it happened. Its value is quoted
+// only when it is the runtime's own (a nil dereference, say): net/http logs
+// the text, and any other value might hold the token.
+func panicText(r any) string {
+	what := fmt.Sprintf("a %T", r)
+	if re, ok := r.(runtime.Error); ok {
+		what = re.Error()
+	}
+	return fmt.Sprintf("mcpserver: token lookup panicked with %s\n\n%s", what, debug.Stack())
+}
+
+// resolve is the work of one flight: look again at what is remembered (an earlier flight
 // may have just ended), take the limits, look the token up and remember the
 // answer. ctx carries no caller's cancellation.
 func (b *bounded) resolve(ctx context.Context, key tokenKey, token string) *outcome {
@@ -232,33 +261,24 @@ func (b *bounded) resolve(ctx context.Context, key tokenKey, token string) *outc
 	}
 	ctx, cancel := context.WithTimeout(ctx, b.opts.LookupTimeout)
 	defer cancel()
-	out := b.call(ctx, token)
+	start := time.Now()
+	info, err := b.lookup(ctx, token)
 	switch {
-	case out.panicked != "":
-	case out.err == nil:
-		b.accept(key, &out.info)
-	case errors.Is(out.err, ErrInvalidToken):
+	case ctx.Err() != nil: // too late to act on, whatever it says
+		return &outcome{err: fmt.Errorf("mcpserver: token lookup: %w", ctx.Err())}
+	case err == nil:
+		b.accept(key, &info, start)
+		return &outcome{info: info}
+	case errors.Is(err, ErrInvalidToken):
 		rej := &RejectedError{Reason: reasonRejected}
 		var given *RejectedError
-		if errors.As(out.err, &given) && given.Reason != "" {
+		if errors.As(err, &given) && given != nil && given.Reason != "" {
 			rej.Reason = given.Reason
 		}
-		out.err = rej
 		b.forget(key, rej.Reason)
+		return &outcome{err: rej}
 	}
-	return out
-}
-
-// call runs the lookup, carrying a panic back to the callers: on the
-// flight's own goroutine it would end the process.
-func (b *bounded) call(ctx context.Context, token string) (out *outcome) {
-	defer func() {
-		if r := recover(); r != nil {
-			out = &outcome{panicked: fmt.Sprintf("mcpserver: token lookup panicked: %v\n\n%s", r, debug.Stack())}
-		}
-	}()
-	info, err := b.lookup(ctx, token)
-	return &outcome{info: info, err: err}
+	return &outcome{err: err}
 }
 
 // remembered returns the answer for key if it can be given without a lookup.
@@ -283,7 +303,9 @@ func (b *bounded) isKnown(key tokenKey) bool {
 	return ok && time.Now().Before(a.known)
 }
 
-func (b *bounded) accept(key tokenKey, info *TokenInfo) {
+// accept remembers a token whose lookup started at start: the answer may be
+// as old as that, so freshness counts from it.
+func (b *bounded) accept(key tokenKey, info *TokenInfo, start time.Time) {
 	now := time.Now()
 	a := acceptedToken{known: info.Expiration}
 	if info.Expiration.IsZero() {
@@ -291,7 +313,7 @@ func (b *bounded) accept(key tokenKey, info *TokenInfo) {
 	}
 	if b.opts.AcceptedTTL > 0 {
 		a.info = *info
-		a.fresh = now.Add(b.opts.AcceptedTTL)
+		a.fresh = start.Add(b.opts.AcceptedTTL)
 		if a.fresh.After(a.known) {
 			a.fresh = a.known
 		}

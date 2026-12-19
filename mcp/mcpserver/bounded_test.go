@@ -165,7 +165,7 @@ func TestBoundedServerErrorNotRemembered(t *testing.T) {
 	f := accepting("a")
 	f.err = errors.New("database down")
 	v := BoundedVerifier(f.lookup, BoundOptions{AcceptedTTL: time.Minute})
-	if _, err := v(t.Context(), "a", nil); !errors.Is(err, f.err) || errors.Is(err, ErrInvalidToken) {
+	if _, err := v(t.Context(), "a", nil); err == nil || !strings.Contains(err.Error(), "database down") || errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("err = %v, want the lookup's own", err)
 	}
 	f.err = nil
@@ -429,8 +429,8 @@ func (asError) As(target any) bool {
 // token's fault, whatever its As method says.
 func TestBoundedServerErrorStaysOne(t *testing.T) {
 	v := BoundedVerifier(func(context.Context, string) (TokenInfo, error) { return TokenInfo{}, asError{} }, BoundOptions{})
-	if _, err := v(t.Context(), "a", nil); errors.Is(err, ErrInvalidToken) || !errors.Is(err, asError{}) {
-		t.Errorf("err = %v, want the lookup's own", err)
+	if _, err := v(t.Context(), "a", nil); err == nil || errors.Is(err, ErrInvalidToken) || errors.As(err, new(*RejectedError)) {
+		t.Errorf("err = %v, want a server error", err)
 	}
 }
 
@@ -549,7 +549,14 @@ func TestBoundedErrorInspectedOnce(t *testing.T) {
 			lookupErr := &fickleError{again: again}
 			var reported error
 			a := validAuth()
-			a.Verifier = BoundedVerifier(func(context.Context, string) (TokenInfo, error) { return TokenInfo{}, lookupErr }, BoundOptions{})
+			inner := BoundedVerifier(func(context.Context, string) (TokenInfo, error) { return TokenInfo{}, lookupErr }, BoundOptions{})
+			a.Verifier = func(ctx context.Context, token string, r *http.Request) (TokenInfo, error) {
+				info, err := inner(ctx, token, r)
+				if err != nil {
+					err = fmt.Errorf("outer: %w", err) // an app's wrapper changes nothing
+				}
+				return info, err
+			}
 			s, err := New(nil, Options{Auth: a, OnError: func(_ context.Context, err error) { reported = err }})
 			if err != nil {
 				t.Fatal(err)
@@ -563,10 +570,6 @@ func TestBoundedErrorInspectedOnce(t *testing.T) {
 			}
 			if reported == nil || !strings.HasSuffix(reported.Error(), "database down") {
 				t.Errorf("reported %v, want the lookup's text", reported)
-			}
-			var got *fickleError
-			if !errors.As(reported, &got) {
-				t.Errorf("reported %T doesn't unwrap to the lookup's error", reported)
 			}
 		})
 	}

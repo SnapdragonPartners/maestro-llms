@@ -64,18 +64,6 @@ func (e *RejectedError) Error() string { return "mcpserver: token rejected: " + 
 
 func (*RejectedError) Unwrap() error { return ErrInvalidToken }
 
-// lookupError is a lookup's error already found to be the server's fault, and
-// its text. Requests share it, so neither is worked out again from err.
-// OnError can still unwrap it.
-type lookupError struct {
-	err  error
-	text string
-}
-
-func (e *lookupError) Error() string { return e.text }
-
-func (e *lookupError) Unwrap() error { return e.err }
-
 // BoundOptions configure BoundedVerifier. A zero field takes its default,
 // and so does a negative one unless its comment says otherwise.
 type BoundOptions struct {
@@ -121,6 +109,8 @@ type BoundOptions struct {
 // flood of bogus tokens doesn't lock out clients already connected, even
 // with every request looked up. Tokens are remembered only by their SHA-256.
 // The state is per process. A TokenInfo may be shared between requests.
+// A lookup's error that isn't a rejection reaches OnError as its text only,
+// so a lookup that needs to act on an error's type does it itself.
 //
 // It returns nil for a nil lookup, which New refuses.
 func BoundedVerifier(lookup TokenLookup, opts BoundOptions) TokenVerifier {
@@ -329,7 +319,9 @@ func (b *bounded) resolve(ctx context.Context, key tokenKey, token string) outco
 		b.forget(key, rej.Reason)
 		return outcome{rejection: rej}
 	}
-	return outcome{err: &lookupError{err: err, text: err.Error()}}
+	// Only the text goes to the requests: they share it, and err's methods
+	// are the app's.
+	return outcome{err: fmt.Errorf("mcpserver: token lookup: %s", err.Error())}
 }
 
 // accept remembers a token whose lookup started at start: the answer may be

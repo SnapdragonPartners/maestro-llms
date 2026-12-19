@@ -762,7 +762,11 @@ serves over stdin/stdout without auth.
   `Resource`'s host, so a server on `127.0.0.1` behind a reverse proxy
   that forwards the public `Host` works as is. Set
   `Options.AllowedHosts` to accept exactly the hosts you list on every
-  request instead (loopback hosts aren't implied). A client
+  request instead (loopback hosts aren't implied). A request body is
+  limited to 4 MiB (413) and must arrive within 10 seconds;
+  `Options.MaxBodyBytes` and `Options.BodyReadTimeout` change either. The
+  time limit covers only the body, not the tool call. Set
+  `http.Server.ReadHeaderTimeout` yourself. A client
   that disconnects doesn't cancel a running tool, so a tool that can run
   long should bound its own work. Arguments reach `Execute` as sent, but
   over HTTP with protocol 2026-07-28 the go-sdk rejects a number outside

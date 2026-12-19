@@ -1820,16 +1820,19 @@ outcome is unknown (a lost COMMIT acknowledgement or remote response) is
 never reported as a refusal, which in-process `Acquire` now shares — see
 [ADR-0052](docs/adr/0052-bucket-detached-leases.md); otherwise additive),
 and **v1.8.1** (a `bucket/postgres` `Acquire` no longer fails on one attempt
-that hits `OpTimeout` before its COMMIT: nothing was admitted, so it backs
-off and tries again, and three such attempts in a row end the wait with the
-last error; so a database that always times out, or a long-held bucket row
-lock, now takes about three `OpTimeout`s plus backoff to fail, not one; a
+that hits `OpTimeout` before its COMMIT, when the timeout comes back in a
+form the package recognizes (lib/pq's SQLSTATE `57014` still ends the wait):
+nothing was admitted, so it backs off and tries again, and three such
+attempts in a row end the wait with the last error; so a database that
+always times out, or a long-held bucket row lock, can now take about three
+`OpTimeout`s plus backoff to fail, not one, unless `MaxWait` or the
+caller's context ends the wait sooner; a
 COMMIT is no longer sent once the attempt's context has ended, and one that
 is sent and fails is still an unknown outcome, never retried — see
 [ADR-0054](docs/adr/0054-bucket-transient-attempt-timeouts.md); indirect
-`golang.org/x/net` v0.64.0 clears GO-2026-7051 and GO-2026-7052, and
-building with Go 1.26.12 or later clears those and GO-2026-7049 in
-`net/http`; no API or schema change).
+`golang.org/x/net` v0.64.0 clears GO-2026-7051 and GO-2026-7052 there; the
+standard library has both and GO-2026-7049, fixed by building with Go
+1.26.12, or 1.27.5 on the 1.27 line; no API or schema change).
 
 The separate `mcp` module has its own v0 line, tagged `mcp/vX.Y.Z` and outside
 the stability contract: **mcp/v0.1.0** (`mcpclient` runs an MCP server's

@@ -741,6 +741,15 @@ serves over stdin/stdout without auth.
   `Auth.Audience`), an unexpired `Expiration` and every scope in `Scopes`,
   and answers with the RFC 6750 challenges MCP clients expect. A
   verifier's error text never reaches the client.
+- **Bounding token checks.** Anyone on the internet can send a bearer
+  token. If checking one costs a database or network call, wrap the check
+  in `mcpserver.BoundedVerifier(lookup, mcpserver.BoundOptions{})`: it caps
+  token size and lookup time, merges simultaneous lookups of one token,
+  limits the rate and number of lookups for tokens it hasn't accepted
+  before, and remembers rejected ones for a minute. Accepted tokens are
+  looked up on every request, so a revocation takes effect at once; set
+  `AcceptedTTL` to cache them for that long instead
+  ([ADR-0055](docs/adr/0055-mcpserver-bounded-verifier.md)).
 - **The authorization server is yours** (or your identity provider's). For
   ChatGPT it needs RFC 8414 or OIDC discovery, PKCE with `S256`, client
   registration by Client ID Metadata Documents and/or dynamic client

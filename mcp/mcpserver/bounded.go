@@ -1,0 +1,336 @@
+package mcpserver
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net/http"
+	"runtime/debug"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/singleflight"
+	"golang.org/x/time/rate"
+)
+
+// Defaults for BoundOptions.
+const (
+	defaultMaxTokenBytes = 4 << 10
+	defaultLookupTimeout = 5 * time.Second
+	defaultMaxConcurrent = 8
+	defaultLookupBurst   = 20
+	defaultLookupEvery   = 100 * time.Millisecond
+	defaultRejectedTTL   = time.Minute
+)
+
+const (
+	// maxRemembered bounds each of a verifier's two token tables.
+	maxRemembered = 4096
+	// noExpiryKnown is how long an accepted token without an expiration
+	// stays known after its last lookup.
+	noExpiryKnown = time.Hour
+)
+
+// Fixed RejectedError reasons, for rejections the lookup gave no reason for.
+const (
+	reasonTooLong  = "token too long"
+	reasonRejected = "rejected"
+)
+
+// ErrVerifierBusy is what a BoundedVerifier returns when its lookup limits
+// are full. It isn't the token's fault, so the client gets a 500, not a 401.
+var ErrVerifierBusy = errors.New("mcpserver: token lookup limits are full")
+
+// TokenLookup checks a token and returns what it asserts, like a
+// TokenVerifier (an error wrapping ErrInvalidToken is the token's fault, any
+// other is the server's), but gets no request: its result is shared between
+// requests that carry the same token. It should honor ctx.
+type TokenLookup func(ctx context.Context, token string) (TokenInfo, error)
+
+// RejectedError is a token's rejection. It wraps ErrInvalidToken. A
+// TokenLookup may return one to say why.
+type RejectedError struct {
+	// Reason is a fixed description, safe to log: never put any part of the
+	// token in it.
+	Reason string
+	// Cached is set when the answer came from the rejected-token cache.
+	Cached bool
+}
+
+func (e *RejectedError) Error() string { return "mcpserver: token rejected: " + e.Reason }
+
+func (*RejectedError) Unwrap() error { return ErrInvalidToken }
+
+// BoundOptions configure BoundedVerifier. A zero field takes its default,
+// and so does a negative one unless its comment says otherwise.
+type BoundOptions struct {
+	// OnReject receives every rejection, cached ones included, and may be
+	// called concurrently. Anyone can cause one, so an app that logs them
+	// should limit how often. Optional.
+	OnReject func(ctx context.Context, rejected *RejectedError)
+	// AcceptedTTL is how long an accepted token is served from memory, never
+	// past its Expiration, and so how long a revoked one can keep working.
+	// Zero or negative looks the token up on every request, so a revocation
+	// takes effect at once.
+	AcceptedTTL time.Duration
+	// RejectedTTL is how long a rejected token is answered from memory.
+	// Default 1 minute; negative doesn't remember rejected tokens.
+	RejectedTTL time.Duration
+	// LookupTimeout bounds one lookup. Default 5 seconds.
+	LookupTimeout time.Duration
+	// LookupEvery and LookupBurst limit lookups of tokens this verifier
+	// hasn't accepted before: LookupBurst at once, then one per LookupEvery.
+	// Defaults 20 and 100 milliseconds.
+	LookupEvery time.Duration
+	LookupBurst int
+	// MaxConcurrent caps those lookups in flight. Default 8.
+	MaxConcurrent int
+	// MaxTokenBytes rejects a longer token without a lookup. Default 4 KiB.
+	MaxTokenBytes int
+}
+
+// BoundedVerifier makes a TokenVerifier of lookup that bounds what the
+// tokens anyone on the internet can send may cost (ADR-0055):
+//
+//   - a token over MaxTokenBytes is rejected without a lookup;
+//   - concurrent requests with one token share one lookup, and a caller that
+//     gives up doesn't end it for the others;
+//   - lookups of tokens not accepted before are limited in rate and number,
+//     and fail with ErrVerifierBusy rather than wait;
+//   - a rejected token is answered from memory for RejectedTTL, and an
+//     accepted one, only if the app asks for it, for AcceptedTTL.
+//
+// Tokens accepted before, and not expired, skip the lookup limits, so a
+// flood of bogus tokens doesn't lock out clients already connected, even
+// with every request looked up. Tokens are remembered only by their SHA-256.
+// The state is per process. A TokenInfo may be shared between requests.
+//
+// It returns nil for a nil lookup, which New refuses.
+func BoundedVerifier(lookup TokenLookup, opts BoundOptions) TokenVerifier {
+	if lookup == nil {
+		return nil
+	}
+	opts.setDefaults()
+	b := &bounded{
+		lookup:   lookup,
+		opts:     opts,
+		limiter:  rate.NewLimiter(rate.Every(opts.LookupEvery), opts.LookupBurst),
+		slots:    make(chan struct{}, opts.MaxConcurrent),
+		accepted: make(map[tokenKey]acceptedToken),
+		rejected: make(map[tokenKey]rejectedToken),
+	}
+	return b.verify
+}
+
+func (o *BoundOptions) setDefaults() {
+	if o.RejectedTTL == 0 {
+		o.RejectedTTL = defaultRejectedTTL
+	}
+	if o.LookupTimeout <= 0 {
+		o.LookupTimeout = defaultLookupTimeout
+	}
+	if o.LookupEvery <= 0 {
+		o.LookupEvery = defaultLookupEvery
+	}
+	if o.LookupBurst <= 0 {
+		o.LookupBurst = defaultLookupBurst
+	}
+	if o.MaxConcurrent <= 0 {
+		o.MaxConcurrent = defaultMaxConcurrent
+	}
+	if o.MaxTokenBytes <= 0 {
+		o.MaxTokenBytes = defaultMaxTokenBytes
+	}
+}
+
+// tokenKey identifies a token without keeping it.
+type tokenKey [sha256.Size]byte
+
+// acceptedToken is a token the lookup accepted: served from memory until
+// fresh, and exempt from the lookup limits until known.
+type acceptedToken struct {
+	fresh, known time.Time
+	info         TokenInfo
+}
+
+type rejectedToken struct {
+	until  time.Time
+	reason string
+}
+
+type bounded struct {
+	lookup   TokenLookup
+	limiter  *rate.Limiter
+	slots    chan struct{}
+	accepted map[tokenKey]acceptedToken
+	rejected map[tokenKey]rejectedToken
+	flights  singleflight.Group
+	opts     BoundOptions
+	mu       sync.Mutex // guards accepted and rejected
+}
+
+// outcome is a lookup's result, shared by every caller of its flight.
+type outcome struct {
+	err      error
+	panicked string // the panic and its stack
+	info     TokenInfo
+}
+
+func (b *bounded) verify(ctx context.Context, token string, _ *http.Request) (TokenInfo, error) {
+	if len(token) > b.opts.MaxTokenBytes {
+		return TokenInfo{}, b.reject(ctx, &RejectedError{Reason: reasonTooLong})
+	}
+	key := tokenKey(sha256.Sum256([]byte(token)))
+	out, ok := b.remembered(key)
+	if !ok {
+		ch := b.flights.DoChan(string(key[:]), func() (any, error) {
+			return b.resolve(context.WithoutCancel(ctx), key, token), nil
+		})
+		select {
+		case <-ctx.Done():
+			return TokenInfo{}, fmt.Errorf("mcpserver: token lookup: %w", context.Cause(ctx))
+		case res := <-ch:
+			out, _ = res.Val.(*outcome)
+		}
+	}
+	if out.panicked != "" {
+		panic(out.panicked) // in the request's goroutine, where net/http recovers it
+	}
+	var rej *RejectedError
+	if errors.As(out.err, &rej) {
+		return TokenInfo{}, b.reject(ctx, rej)
+	}
+	return out.info, out.err
+}
+
+func (b *bounded) reject(ctx context.Context, rej *RejectedError) error {
+	if b.opts.OnReject != nil {
+		own := *rej // rej is shared with the flight's other callers
+		b.opts.OnReject(ctx, &own)
+	}
+	return rej
+}
+
+// resolve is one flight: look again at what is remembered (an earlier flight
+// may have just ended), take the limits, look the token up and remember the
+// answer. ctx carries no caller's cancellation.
+func (b *bounded) resolve(ctx context.Context, key tokenKey, token string) *outcome {
+	if out, ok := b.remembered(key); ok {
+		return out
+	}
+	if !b.isKnown(key) {
+		select {
+		case b.slots <- struct{}{}:
+			defer func() { <-b.slots }()
+		default:
+			return &outcome{err: ErrVerifierBusy}
+		}
+		if !b.limiter.Allow() {
+			return &outcome{err: ErrVerifierBusy}
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, b.opts.LookupTimeout)
+	defer cancel()
+	out := b.call(ctx, token)
+	switch {
+	case out.panicked != "":
+	case out.err == nil:
+		b.accept(key, &out.info)
+	case errors.Is(out.err, ErrInvalidToken):
+		rej := &RejectedError{Reason: reasonRejected}
+		var given *RejectedError
+		if errors.As(out.err, &given) && given.Reason != "" {
+			rej.Reason = given.Reason
+		}
+		out.err = rej
+		b.forget(key, rej.Reason)
+	}
+	return out
+}
+
+// call runs the lookup, carrying a panic back to the callers: on the
+// flight's own goroutine it would end the process.
+func (b *bounded) call(ctx context.Context, token string) (out *outcome) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = &outcome{panicked: fmt.Sprintf("mcpserver: token lookup panicked: %v\n\n%s", r, debug.Stack())}
+		}
+	}()
+	info, err := b.lookup(ctx, token)
+	return &outcome{info: info, err: err}
+}
+
+// remembered returns the answer for key if it can be given without a lookup.
+func (b *bounded) remembered(key tokenKey) (*outcome, bool) {
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if a, ok := b.accepted[key]; ok && now.Before(a.fresh) {
+		return &outcome{info: a.info}, true
+	}
+	if r, ok := b.rejected[key]; ok && now.Before(r.until) {
+		return &outcome{err: &RejectedError{Reason: r.reason, Cached: true}}, true
+	}
+	return nil, false
+}
+
+// isKnown reports a token accepted before and not expired since.
+func (b *bounded) isKnown(key tokenKey) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	a, ok := b.accepted[key]
+	return ok && time.Now().Before(a.known)
+}
+
+func (b *bounded) accept(key tokenKey, info *TokenInfo) {
+	now := time.Now()
+	a := acceptedToken{known: info.Expiration}
+	if info.Expiration.IsZero() {
+		a.known = now.Add(max(noExpiryKnown, b.opts.AcceptedTTL))
+	}
+	if b.opts.AcceptedTTL > 0 {
+		a.info = *info
+		a.fresh = now.Add(b.opts.AcceptedTTL)
+		if a.fresh.After(a.known) {
+			a.fresh = a.known
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.rejected, key)
+	makeRoom(b.accepted, key, func(a acceptedToken) bool { return !now.Before(a.known) })
+	b.accepted[key] = a
+}
+
+// forget drops a token the lookup rejected, and remembers the rejection.
+func (b *bounded) forget(key tokenKey, reason string) {
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.accepted, key)
+	if b.opts.RejectedTTL <= 0 {
+		return
+	}
+	makeRoom(b.rejected, key, func(r rejectedToken) bool { return !now.Before(r.until) })
+	b.rejected[key] = rejectedToken{until: now.Add(b.opts.RejectedTTL), reason: reason}
+}
+
+// makeRoom keeps m under maxRemembered before key is added: it drops the
+// expired entries and, if there are none, an arbitrary one.
+func makeRoom[V any](m map[tokenKey]V, key tokenKey, expired func(V) bool) {
+	if _, ok := m[key]; ok || len(m) < maxRemembered {
+		return
+	}
+	for k, v := range m {
+		if expired(v) {
+			delete(m, k)
+		}
+	}
+	for k := range m {
+		if len(m) < maxRemembered {
+			return
+		}
+		delete(m, k)
+	}
+}

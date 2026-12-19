@@ -1803,7 +1803,7 @@ matching `providers.ErrUnsupportedOption` and an unknown ID one matching
 `providers.ErrUnknownProvider`; on Vertex, `BaseURL` is the Private Service
 Connect root without `/v1`; importing `llms/providers` links every provider
 SDK — see [ADR-0048](docs/adr/0048-provider-neutral-constructor.md); purely
-additive, nothing changes for existing callers), and **v1.8.0**
+additive, nothing changes for existing callers), **v1.8.0**
 (**database migration required for `bucket/postgres` users**: apply
 `000002_detached_leases.up.sql` from `postgres.Migrations()` before deploying, or
 `postgres.New` fails with `*postgres.SchemaError` (required v2, found v1);
@@ -1818,7 +1818,18 @@ holder uses `bucket/remote`, a `bucket.Limiter` over the app's own
 detached adjustment applies only while the lease is live; an acquire whose
 outcome is unknown (a lost COMMIT acknowledgement or remote response) is
 never reported as a refusal, which in-process `Acquire` now shares — see
-[ADR-0052](docs/adr/0052-bucket-detached-leases.md); otherwise additive).
+[ADR-0052](docs/adr/0052-bucket-detached-leases.md); otherwise additive),
+and **v1.8.1** (a `bucket/postgres` `Acquire` no longer fails on one attempt
+that hits `OpTimeout` before its COMMIT: nothing was admitted, so it backs
+off and tries again, and three such attempts in a row end the wait with the
+last error; so a database that always times out, or a long-held bucket row
+lock, now takes about three `OpTimeout`s plus backoff to fail, not one; a
+COMMIT is no longer sent once the attempt's context has ended, and one that
+is sent and fails is still an unknown outcome, never retried — see
+[ADR-0054](docs/adr/0054-bucket-transient-attempt-timeouts.md); indirect
+`golang.org/x/net` v0.64.0 clears GO-2026-7051 and GO-2026-7052, and
+building with Go 1.26.12 or later clears those and GO-2026-7049 in
+`net/http`; no API or schema change).
 
 The separate `mcp` module has its own v0 line, tagged `mcp/vX.Y.Z` and outside
 the stability contract: **mcp/v0.1.0** (`mcpclient` runs an MCP server's

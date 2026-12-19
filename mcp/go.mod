@@ -2,7 +2,7 @@ module github.com/SnapdragonPartners/maestro-llms/mcp
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/SnapdragonPartners/maestro-llms v1.7.0

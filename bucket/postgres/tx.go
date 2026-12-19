@@ -90,9 +90,12 @@ func (l *Limiter) Limits(ctx context.Context, name string) (bucket.Limits, error
 // The caller owns tx: this neither begins, commits nor rolls it back, and
 // sets no lock timeout (bound the wait with ctx, or SET LOCAL lock_timeout
 // in your transaction). Keep the transaction short once the lock is held:
-// every Acquire and Adjust on the bucket waits behind it, and fails after
-// OpTimeout, which for Adjust means the call's actual usage goes
-// unrecorded.
+// every Acquire and Adjust on the bucket waits behind it. Adjust fails
+// after OpTimeout, which means the call's actual usage goes unrecorded;
+// Acquire polls again after each attempt that times out in a recognized
+// shape and fails after three in a row, about 3 x OpTimeout plus backoff,
+// unless MaxWait or the caller's context ends it sooner (ADR-0054; with
+// lib/pq a timeout reported as SQLSTATE 57014 ends it after one).
 func (l *Limiter) LockLimits(ctx context.Context, tx Tx, name string) (bucket.Limits, error) {
 	if tx == nil {
 		return bucket.Limits{}, errors.New("postgres: LockLimits: nil Tx")

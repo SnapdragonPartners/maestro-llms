@@ -82,6 +82,12 @@ func CheckSchema(ctx context.Context, db *sql.DB) error {
 // so the package recognizes SQLSTATEs without importing a driver.
 type sqlState interface{ SQLState() string }
 
+// isLockTimeout reports a lock wait ended by lock_timeout (lock_not_available).
+func isLockTimeout(err error) bool {
+	var s sqlState
+	return errors.As(err, &s) && s.SQLState() == "55P03"
+}
+
 // isSchemaMissing reports an undefined table, column or schema.
 func isSchemaMissing(err error) bool {
 	var s sqlState

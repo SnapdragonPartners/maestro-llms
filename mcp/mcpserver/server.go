@@ -66,9 +66,10 @@ type Options struct {
 	// addresses. An entry with a port, scheme, path or wildcard is an error
 	// from New.
 	AllowedHosts []string
-	// MaxBodyBytes bounds a request body sent to Handler; a longer one gets
-	// 413. Zero is 4 MiB. Negative is no bound, for an app that bounds
-	// bodies itself.
+	// MaxBodyBytes bounds how much of a request body is read, for Handler
+	// and MetadataHandler (which reads none itself); a longer body sent to
+	// Handler gets 413. Zero is 4 MiB. Negative is no bound, for an app that
+	// bounds bodies itself.
 	MaxBodyBytes int64
 	// BodyReadTimeout bounds how long a request body may take to arrive,
 	// for Handler and MetadataHandler. It does not bound the tool call:

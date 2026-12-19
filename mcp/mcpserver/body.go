@@ -19,7 +19,8 @@ const (
 var errBodyTimeout = errors.New("request body did not arrive in time")
 
 // bodyBounds limits a request body's size and how long it may take to
-// arrive (ADR-0050, amended for #215). A value <= 0 is no bound.
+// arrive (ADR-0050, amended for #215). A negative value is no bound;
+// newBodyBounds has replaced an Options zero with the default.
 type bodyBounds struct {
 	maxBytes int64
 	timeout  time.Duration

@@ -163,6 +163,39 @@ func TestBodyDeadlineTiming(t *testing.T) {
 	}
 }
 
+// TestTrickledBody: the deadline is for the whole body, so a client that
+// keeps sending a little at a time doesn't extend it.
+func TestTrickledBody(t *testing.T) {
+	const timeout = 200 * time.Millisecond
+	ts := bodyServer(t, Options{BodyReadTimeout: timeout})
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ts.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err = io.WriteString(conn, "POST /mcp HTTP/1.1\r\nHost: localhost\r\n"+authHeader+mcpHeaders+"Content-Length: 1000\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for { // until the test closes the connection
+			if _, werr := io.WriteString(conn, " "); werr != nil {
+				return
+			}
+			time.Sleep(timeout / 10)
+		}
+	}()
+	_ = conn.SetReadDeadline(time.Now().Add(10 * timeout)) // the whole body would take 100
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("no response while the body trickles in: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(b), errBodyTimeout.Error()) {
+		t.Errorf("%d %s, want 400 naming the timeout", resp.StatusCode, b)
+	}
+}
+
 func TestMaxBodyBytes(t *testing.T) {
 	// padded is initialize, padded with spaces to n bytes.
 	padded := func(n int) string { return initializeBody + strings.Repeat(" ", n-len(initializeBody)) }

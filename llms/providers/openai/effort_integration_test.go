@@ -12,7 +12,8 @@ import (
 )
 
 // newOpenAIReasoningClient is a client on OPENAI_REASONING_MODEL, which must
-// be a reasoning model (default gpt-5-mini), for tests that set an effort.
+// be a reasoning model (default gpt-5.4-mini), for tests that set an effort.
+// Newer models reject the minimal effort, so the tests use low.
 func newOpenAIReasoningClient(t *testing.T) llms.ChatClient {
 	t.Helper()
 	key := os.Getenv("OPENAI_API_KEY")
@@ -21,7 +22,7 @@ func newOpenAIReasoningClient(t *testing.T) llms.ChatClient {
 	}
 	model := os.Getenv("OPENAI_REASONING_MODEL")
 	if model == "" {
-		model = "gpt-5-mini"
+		model = "gpt-5.4-mini"
 	}
 	c, err := openai.New(openai.WithAPIKey(key), openai.WithModel(model))
 	if err != nil {
@@ -33,7 +34,7 @@ func newOpenAIReasoningClient(t *testing.T) llms.ChatClient {
 // ADR-0022: effort maps to reasoning.effort.
 func TestIntegrationOpenAIReasoningEffort(t *testing.T) {
 	livetest.ReasoningControl(t, newOpenAIReasoningClient(t),
-		livetest.Same(llms.ReasoningConfig{Effort: llms.ReasoningEffortMinimal}),
+		livetest.Same(llms.ReasoningConfig{Effort: llms.ReasoningEffortLow}),
 		livetest.Same(llms.ReasoningConfig{Effort: llms.ReasoningEffortHigh}),
 	)
 }

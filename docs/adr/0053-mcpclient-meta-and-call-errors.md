@@ -206,9 +206,15 @@ type appears in the API (ADR-0049 §2); `Unwrap` reaches the SDK's error, as
 The three classes and the rules in §2 are unchanged. The SDK's behavior
 under them changed (v1.9.0):
 
-- **`Execute` sends at most one `tools/call`.** The SDK can send more on its
-  own, in two ways, and `mcpclient` turns both off: it can't tell whether a
-  repeat is safe, and the app decides that from the error class.
+- **`Execute` makes the SDK send at most one `tools/call`.** The SDK can send
+  more on its own, in two ways, and `mcpclient` turns both off: it can't tell
+  whether a repeat is safe, and the app decides that from the error class.
+  This is about the SDK. Below it, Go's `net/http` can still put one request
+  on the wire twice: when it follows a same-origin 307 or 308, and when it
+  replays a request on a new connection because the server reset the HTTP/2
+  stream or the connection in a way that reads as "not processed". That was
+  so before v1.9.1. A write that must not repeat needs an idempotency key
+  (`Options.Meta`), which every copy of the request carries.
   - *On an error.* v1.9.0's `CallTool` lists the tools again and resends a
     call when its error contains a `HeaderMismatch` code (-32020) and the
     tool's `x-mcp-header` annotations have changed. The SDK takes a JSON-RPC
@@ -254,7 +260,8 @@ under them changed (v1.9.0):
   send them for their own state.
 - **Redirects.** The SDK follows a redirect only within the same origin
   (an upgrade from http to https on default ports included) and only if it
-  keeps the method, unless the app's `http.Client` sets `CheckRedirect`. A
+  keeps the method, unless the app's `http.Client` sets `CheckRedirect` or the process runs
+  with `MCPGODEBUG=followallredirects=1`, the SDK's temporary override. A
   refused redirect is `ErrOutcomeUnknown`: the first server did receive the
   call.
 

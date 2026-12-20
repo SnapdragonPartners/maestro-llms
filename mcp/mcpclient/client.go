@@ -114,9 +114,9 @@ func Connect(ctx context.Context, t Transport, opts Options) (*Session, error) {
 	}
 	s := &Session{opts: opts, pages: map[string]rawPage{}, listGate: make(chan struct{}, 1)}
 	client := mcp.NewClient(&mcp.Implementation{Name: implementationName, Version: moduleVersion()}, &mcp.ClientOptions{
-		// Execute sends one tools/call, never more (ADR-0053, amendment for
-		// v1.9.1): here the SDK would resend when a result asks for input, and
-		// sealCallErrors stops it resending on an error. This client has no
+		// The SDK must not resend a call on its own (ADR-0053, amendment for
+		// v1.9.1): here it would resend when a result asks for input, and
+		// sealCallErrors stops it doing so on an error. This client has no
 		// input to give, so it advertises none (the SDK's default is roots).
 		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
 		Capabilities:   &mcp.ClientCapabilities{},

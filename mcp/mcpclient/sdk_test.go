@@ -199,6 +199,8 @@ func TestInputRequiredNotResent(t *testing.T) {
 		"result type alone":      {result: `"resultType":"input_required","content":[]`},
 		"with content":           {result: `"resultType":"input_required","content":[{"type":"text","text":"partial"}]`},
 		"busy, no requests":      {result: `"resultType":"input_required","inputRequests":{},"content":[]`},
+		"busy, no result type":   {result: `"inputRequests":{},"content":[]`},
+		"busy, with content":     {result: `"inputRequests":{},"content":[{"type":"text","text":"partial"}]`},
 		"request state":          {result: `"resultType":"input_required","requestState":"s1","content":[]`},
 		"state, no result type":  {result: `"requestState":"s1","content":[{"type":"text","text":"partial"}]`},
 		"roots":                  {result: `"resultType":"input_required","inputRequests":{"r":{"method":"roots/list","params":{}}},"content":[]`},

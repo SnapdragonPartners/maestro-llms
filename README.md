@@ -662,7 +662,8 @@ out := toolloop.Run(ctx, toolloop.Config{
 For a remote server use `mcpclient.StreamableHTTP(url, httpClient)`; the
 `http.Client` carries any credentials, since the package sources none. A
 redirect to another origin isn't followed unless your client sets
-`CheckRedirect`.
+`CheckRedirect` (or the process sets the MCP SDK's
+`MCPGODEBUG=followallredirects=1`).
 
 - **Names.** A name the model sees must match `^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$`,
   which every provider accepts. A tool that breaks it is reported, not
@@ -686,7 +687,9 @@ redirect to another origin isn't followed unless your client sets
   `Malformed` set for a result the client can't use, such as one asking for
   more input) or
   `mcpclient.ErrOutcomeUnknown` (it may have run). When the client can't be
-  sure, it says unknown, never not sent, and it never resends a call itself
+  sure, it says unknown, never not sent. It doesn't resend a call, but Go's
+  HTTP transport can replay one, so send an idempotency key with a write
+  that must not repeat
   ([ADR-0053](docs/adr/0053-mcpclient-meta-and-call-errors.md)).
 - **Per-call `_meta`.** `Options.Meta` returns the `_meta` to send with each
   call, read from the `ctx` `Execute` gets (a run ID, an idempotency key).

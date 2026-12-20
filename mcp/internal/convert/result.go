@@ -13,10 +13,11 @@ import (
 )
 
 // asksForInput reports whether r is a request for input rather than a
-// finished call, whatever else it carries. A tool that says it failed has
+// finished call, whatever else it carries. An empty set of requests is how a
+// server says it is busy. A tool that says it failed has
 // finished: that is an answer for the model.
 func asksForInput(r *mcp.CallToolResult) bool {
-	return !r.IsError && (r.NeedsInput() || len(r.InputRequests) > 0 || r.RequestState != "")
+	return !r.IsError && (r.NeedsInput() || r.InputRequests != nil || r.RequestState != "")
 }
 
 // Result maps an MCP tool-call result to the loop's result (ADR-0049 §4.7).

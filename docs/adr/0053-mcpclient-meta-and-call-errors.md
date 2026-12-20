@@ -142,10 +142,13 @@ error's shape isn't distinctive.
 
 Note that the go-sdk server sends a tool handler's error with code 0, so
 `Code` 0 is a real code; `Malformed` is what marks a malformed result.
+(Since go-sdk v1.9.0 a handler's plain error has code -32603; 0 comes from
+older servers. See the amendment.)
 
 #### 2.3 Pinned to the go-sdk's error shapes
 
-The classification reads the go-sdk v1.8.0's error shapes: the direct
+The classification reads the go-sdk's error shapes, first v1.8.0's and now
+v1.9.1's (re-read for the amendment): the direct
 wrap in its call layer, its sentinel codes, and its handling of a failed
 connection. Tests pin each one end to end (the in-memory transport, a raw
 JSON-RPC server, and Streamable HTTP against a real go-sdk handler), and a
@@ -198,13 +201,14 @@ type appears in the API (ADR-0049 §2); `Unwrap` reaches the SDK's error, as
   (loop outcomes).
 - MCP specification: `_meta` key format and reservations; Streamable HTTP
   session management (404 for a terminated session).
-- go-sdk v1.8.0: `mcp/transport.go` (`call`), `internal/jsonrpc2/conn.go`,
+- go-sdk v1.8.0, and v1.9.1 for the amendment: `mcp/transport.go` (`call`), `internal/jsonrpc2/conn.go`,
   `mcp/streamable.go` (`Write`, `handleSSE`, `checkResponse`).
 
 ## Amendment: go-sdk v1.9.1 (2026-12-20)
 
 The three classes and the rules in §2 are unchanged. The SDK's behavior
-under them changed (v1.9.0):
+under them changed (v1.9.0). This describes its defaults: a process can
+bring some of the old behavior back with `MCPGODEBUG` settings.
 
 - **`Execute` makes the SDK send at most one `tools/call`.** The SDK can send
   more on its own, in two ways, and `mcpclient` turns both off: it can't tell
@@ -265,5 +269,7 @@ under them changed (v1.9.0):
   refused redirect is `ErrOutcomeUnknown`: the first server did receive the
   call.
 
-`mcpclient/sdk_test.go` pins each of these except the handler code, which
-is the server's to choose.
+`mcpclient/sdk_test.go` pins each of these except the codes. Nothing
+pins which codes the SDK now creates, so a later bump has to read for that
+again; `TestRawServerReplies` and `TestClassifyShapes` pin only that the
+excluded ones stay excluded.

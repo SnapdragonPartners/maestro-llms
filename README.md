@@ -1899,7 +1899,8 @@ answer) — see
 v1.9.1, where `mcpclient` turns off the SDK's own resends so `Execute`
 never makes it send a `tools/call` twice, a result asking for more input is
 a `*CallError` with `Malformed` unless it has `isError`, the client no longer advertises roots,
-redirects to another origin aren't followed, most failed HTTP requests no
+redirects to another origin aren't followed by default (an `http.Client`
+with its own `CheckRedirect` decides), most failed HTTP requests no
 longer end a 2026-07-28 session, and numbers in `structuredContent` arrive
 exactly — see the [ADR-0053](docs/adr/0053-mcpclient-meta-and-call-errors.md)
 amendment; still root v1.7.0).

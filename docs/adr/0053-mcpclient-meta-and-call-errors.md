@@ -152,7 +152,9 @@ v1.9.1's (re-read for the amendment): the direct
 wrap in its call layer, its sentinel codes, and its handling of a failed
 connection. Tests pin each one end to end (the in-memory transport, a raw
 JSON-RPC server, and Streamable HTTP against a real go-sdk handler), and a
-table test pins the shapes `classify` relies on. A go-sdk bump must pass
+table test pins the shapes `classify` relies on. (The sentinel codes are
+the exception: those tests supply the codes themselves, so they don't notice
+an SDK that starts creating a new one.) A go-sdk bump must pass
 them; Dependabot keeps go-sdk bumps ungrouped (ADR-0049 §6). If a future
 SDK changes a shape, the safe failure is a server error reported as
 unknown; the tests fail before that ships.

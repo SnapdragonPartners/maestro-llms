@@ -295,7 +295,8 @@ pre-call as today (ADR-0041); the client doesn't predict per provider.
 A result with no content blocks and a `structuredContent` value gets that
 value as JSON text. When there are content blocks, `structuredContent` is
 not added (MCP asks servers to include a text form of it already). Since
-go-sdk v1.9.0 its numbers are exactly as the server wrote them, and an
+go-sdk v1.9.0 its numbers are by default exactly as the server wrote them
+(`MCPGODEBUG=structuredcontentfloat64=1` brings the old rounding back), and an
 explicit `null` is the text `null`; before, numbers went through float64.
 
 A result that asks the client for more input (`input_required`, input

@@ -31,7 +31,9 @@ type TokenLookup func(ctx context.Context, token string) (TokenInfo, error)
 ```
 
 1. **Tokens accepted before skip the limits.** The verifier remembers which
-   tokens the lookup has accepted, until each one's `Expiration`. Their
+   tokens the lookup has accepted, until each one's `Expiration`. One
+   without an expiration (`Auth.AllowMissingExpiration`) stays known for an
+   hour after its last lookup, or for `AcceptedTTL` if that is longer. Their
    lookups don't count against the rate or the number in flight; every other
    token's do. A made-up token can't be among them, so the limits bound
    exactly the traffic that is unproven. Lookups for known tokens are still
@@ -121,3 +123,15 @@ Rejected alternatives:
   load balancer, in front of `Handler`.
 - **Hold the state in shared storage.** It would add the database call the
   bounds exist to avoid.
+
+## References
+
+- #216; morris#939; ADR-0050 §7 (the resource server and `TokenVerifier`);
+  gateway-mcp's ADR-0003 decision 3 (the bounds this generalizes).
+- `mcp/mcpserver/bounded.go`: `BoundedVerifier`, `TokenLookup`,
+  `BoundOptions`, `RejectedError`, `ErrVerifierBusy`; `mcp/mcpserver/auth.go`
+  (`TokenVerifier`, `ErrInvalidToken`).
+- Tests: `mcp/mcpserver/bounded_test.go`, notably `TestBoundedFlood` and
+  `TestBoundedRevocation` (decisions 1 and 2), `TestBoundedStuckLookup` (4),
+  `TestBoundedMerged` (5), `TestBoundedPanic` (7) and
+  `TestBoundedErrorInspectedOnce` (8).

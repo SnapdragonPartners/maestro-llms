@@ -1,6 +1,6 @@
 # 0050. `mcpserver`: serve `toolloop.Tool` over MCP, as an OAuth resource server
 
-- **Status:** Accepted; §6's DNS-rebinding default amended for reverse proxies (2026-11-23, #188), a request's `_meta` passed to `Execute` (2026-11-24, #200), and request bodies bounded (2026-12-19, #215); see the amendments at the end
+- **Status:** Accepted; §6's DNS-rebinding default amended for reverse proxies (2026-11-23, #188), a request's `_meta` passed to `Execute` (2026-11-24, #200), and request bodies bounded (2026-12-19, #215), see the amendments at the end; §7 extended by [ADR-0055](0055-mcpserver-bounded-verifier.md) (a bounded `TokenVerifier`, 2026-12-19, #216)
 - **Date:** 2026-11-17
 
 ## Context

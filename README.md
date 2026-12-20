@@ -1886,13 +1886,15 @@ still go-sdk v1.8.0 and root v1.7.0).
 **mcp/v0.4.0** (`mcpserver` bounds request bodies itself: `MaxBodyBytes`,
 4 MiB by default (413 beyond it), and `BodyReadTimeout`, 10 seconds by
 default for the body to arrive (a slower body now gets a 400), around
-`Handler` and `MetadataHandler` — see the
+`Handler` and `MetadataHandler`, given a `ResponseWriter` that supports
+deadlines (middleware must provide `Unwrap`) — see the
 [ADR-0050](docs/adr/0050-mcp-server.md) amendment for #215;
 `mcpserver.BoundedVerifier` wraps an app's token lookup in limits on what
 made-up bearer tokens can cost (token size, lookup time, shared lookups, a
 rate and concurrency limit that tokens accepted before skip, a one-minute
-cache of rejected tokens), looking up accepted tokens on every request by
-default so a revocation takes effect at once — see
+cache of rejected tokens), by default without caching accepted tokens, so a revocation takes effect
+on the next lookup (a request that joins one already in flight shares its
+answer) — see
 [ADR-0055](docs/adr/0055-mcpserver-bounded-verifier.md); built on go-sdk
 v1.9.1, where `mcpclient` turns off the SDK's own resends so `Execute`
 never makes it send a `tools/call` twice, a result asking for more input is

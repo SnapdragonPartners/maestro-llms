@@ -113,8 +113,15 @@ func Connect(ctx context.Context, t Transport, opts Options) (*Session, error) {
 		return nil, errors.New("mcpclient: zero Transport (or Command(nil)); use Command with a non-nil exec.Cmd, or StreamableHTTP")
 	}
 	s := &Session{opts: opts, pages: map[string]rawPage{}, listGate: make(chan struct{}, 1)}
-	client := mcp.NewClient(&mcp.Implementation{Name: implementationName, Version: moduleVersion()}, nil)
-	client.AddSendingMiddleware(s.recordListing)
+	client := mcp.NewClient(&mcp.Implementation{Name: implementationName, Version: moduleVersion()}, &mcp.ClientOptions{
+		// The SDK must not resend a call on its own (ADR-0053, amendment for
+		// v1.9.1): here it would resend when a result asks for input, and
+		// sealCallErrors stops it doing so on an error. This client has no
+		// input to give, so it advertises none (the SDK's default is roots).
+		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
+		Capabilities:   &mcp.ClientCapabilities{},
+	})
+	client.AddSendingMiddleware(s.recordListing, sealCallErrors)
 	cs, err := client.Connect(ctx, t.t, nil)
 	if err != nil {
 		return nil, fmt.Errorf("mcpclient: connect: %w", err)

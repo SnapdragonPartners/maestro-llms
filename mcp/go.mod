@@ -6,7 +6,7 @@ toolchain go1.26.12
 
 require (
 	github.com/SnapdragonPartners/maestro-llms v1.7.0
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.1
 	golang.org/x/time v0.16.0
 )
 

@@ -308,6 +308,7 @@ func TestRawServerReplies(t *testing.T) {
 					t.Errorf("CallError = %+v", ce)
 				}
 			}},
+		{name: "header mismatch", member: `"error":{"code":-32020,"message":"header mismatch"}`, want: ErrServerError},
 		{name: "invalid params", member: `"error":{"code":-32602,"message":"bad"}`, want: ErrServerError},
 		{name: "malformed result", member: `"result":{"content":[{"type":"image","data":""}]}`, want: ErrServerError,
 			check: func(t *testing.T, ce *CallError) {

@@ -1,6 +1,6 @@
 # 0053. `mcpclient`: per-call `_meta` and classified call errors
 
-- **Status:** Accepted; the server side (`mcpserver.MetaFromContext`) added by the ADR-0050 amendment for #200 (2026-11-24)
+- **Status:** Accepted; the server side (`mcpserver.MetaFromContext`) added by the ADR-0050 amendment for #200 (2026-11-24); re-verified on go-sdk v1.9.1 (2026-12-20), see the amendment at the end
 - **Date:** 2026-11-23
 
 ## Context
@@ -142,14 +142,19 @@ error's shape isn't distinctive.
 
 Note that the go-sdk server sends a tool handler's error with code 0, so
 `Code` 0 is a real code; `Malformed` is what marks a malformed result.
+(Since go-sdk v1.9.0 a handler's plain error has code -32603; 0 comes from
+older servers. See the amendment.)
 
 #### 2.3 Pinned to the go-sdk's error shapes
 
-The classification reads the go-sdk v1.8.0's error shapes: the direct
+The classification reads the go-sdk's error shapes, first v1.8.0's and now
+v1.9.1's (re-read for the amendment): the direct
 wrap in its call layer, its sentinel codes, and its handling of a failed
 connection. Tests pin each one end to end (the in-memory transport, a raw
 JSON-RPC server, and Streamable HTTP against a real go-sdk handler), and a
-table test pins the shapes `classify` relies on. A go-sdk bump must pass
+table test pins the shapes `classify` relies on. (The sentinel codes are
+the exception: those tests supply the codes themselves, so they don't notice
+an SDK that starts creating a new one.) A go-sdk bump must pass
 them; Dependabot keeps go-sdk bumps ungrouped (ADR-0049 §6). If a future
 SDK changes a shape, the safe failure is a server error reported as
 unknown; the tests fail before that ships.
@@ -198,5 +203,75 @@ type appears in the API (ADR-0049 §2); `Unwrap` reaches the SDK's error, as
   (loop outcomes).
 - MCP specification: `_meta` key format and reservations; Streamable HTTP
   session management (404 for a terminated session).
-- go-sdk v1.8.0: `mcp/transport.go` (`call`), `internal/jsonrpc2/conn.go`,
+- go-sdk v1.8.0, and v1.9.1 for the amendment: `mcp/transport.go` (`call`), `internal/jsonrpc2/conn.go`,
   `mcp/streamable.go` (`Write`, `handleSSE`, `checkResponse`).
+
+## Amendment: go-sdk v1.9.1 (2026-12-20)
+
+The three classes and the rules in §2 are unchanged. The SDK's behavior
+under them changed (v1.9.0). This describes its defaults: a process can
+bring some of the old behavior back with `MCPGODEBUG` settings.
+
+- **`Execute` makes the SDK send at most one `tools/call`.** The SDK can send
+  more on its own, in two ways, and `mcpclient` turns both off: it can't tell
+  whether a repeat is safe, and the app decides that from the error class.
+  This is about the SDK. Below it, Go's `net/http` can still put one request
+  on the wire twice: when it follows a same-origin 307 or 308, and when it
+  replays a request on a new connection because the server reset the HTTP/2
+  stream or the connection in a way that reads as "not processed". That was
+  so before v1.9.1. A write that must not repeat needs an idempotency key
+  (`Options.Meta`), which every copy of the request carries.
+  - *On an error.* v1.9.0's `CallTool` lists the tools again and resends a
+    call when its error contains a `HeaderMismatch` code (-32020) and the
+    tool's `x-mcp-header` annotations have changed. The SDK takes a JSON-RPC
+    error from an HTTP error response without checking its request ID, so
+    the error may not be this call's answer and the first request may have
+    run. Its listing also runs outside `Tools`' gate, so it could overwrite
+    the raw page a concurrent `Tools` call checks (ADR-0049 §4.5), and it
+    follows a repeated cursor forever. A sending middleware
+    (`sealCallErrors`) hands `CallTool` every `tools/call` error in a wrapper
+    it can't look into, and `classify` opens it. After a real mismatch the
+    call fails, as in v1.8.0. The app calls `Tools` again to pick up the
+    change; if the server gave the listing a cache lifetime, the SDK may
+    still return the old one until that ends, and reconnecting gets a fresh
+    one at once.
+  - *On a result that asks for input* (a multi round-trip request). The SDK
+    answered it and resent the call, and since v1.9.0 does so for a bare
+    `resultType: "input_required"`, even beside `isError: true`, which lost
+    the tool's error. `MultiRoundTrip.Disabled` turns this off. Such a result
+    is now a `*CallError` with `Malformed` set, unless it has `isError`: then
+    it is the tool's error, as any other. The client had no input to give
+    beyond an empty list of roots, so it no longer advertises roots. What is
+    lost, compared with v1.8.0, is a call to a server that needs several
+    rounds without needing input, or that answers "busy" this way: both are
+    errors now. Supporting them would be a new decision.
+- **Most failed HTTP requests fail only their own call** on a session under
+  protocol 2026-07-28: an HTTP error status, a connection dropped before or
+  during the response, and a JSON response that doesn't decode. Before, a
+  404 or an undecodable response ended the session: every waiting call
+  failed and later ones were `ErrNotSent`. Now the call is still
+  `ErrOutcomeUnknown`, waiting calls get their answers, and the session
+  stays usable. This isn't a promise about every failure: a response with an
+  unexpected content type, for one, still ends the session. Sessions under
+  older protocols behave as §2.1 describes.
+- **An error that ends the connection** now reaches waiting calls inside
+  `mcp.ErrConnectionClosed`, with its cause wrapped beside it. The cause can
+  be a JSON-RPC error, but not one the call layer wraps directly, so §2.2's
+  rule still reports it as unknown.
+- **Codes.** A handler error without a code is now -32603, not 0, so on a
+  v1.9 server `Code` 0 no longer means that. The SDK merged its two
+  "closing" codes into -32004, and no longer hands a bare -32600 to waiting
+  calls. The codes excluded in §2.2 stay excluded: the cost is a server
+  error reported as unknown, which is safe, and servers on older SDKs still
+  send them for their own state.
+- **Redirects.** The SDK follows a redirect only within the same origin
+  (an upgrade from http to https on default ports included) and only if it
+  keeps the method, unless the app's `http.Client` sets `CheckRedirect` or the process runs
+  with `MCPGODEBUG=followallredirects=1`, the SDK's temporary override. A
+  refused redirect is `ErrOutcomeUnknown`: the first server did receive the
+  call.
+
+`mcpclient/sdk_test.go` pins each of these except the codes. Nothing
+pins which codes the SDK now creates, so a later bump has to read for that
+again; `TestRawServerReplies` and `TestClassifyShapes` pin only that the
+excluded ones stay excluded.

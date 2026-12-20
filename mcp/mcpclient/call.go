@@ -56,8 +56,8 @@ type CallError struct {
 	Message string
 	// Data is the JSON-RPC error's data member, as the server sent it.
 	Data json.RawMessage
-	// Code is the JSON-RPC error code (the go-sdk server sends 0 for a tool
-	// handler's error); zero when Malformed.
+	// Code is the JSON-RPC error code (for a tool handler's plain error, a
+	// go-sdk server sends -32603, or 0 before v1.9.0); zero when Malformed.
 	Code int64
 	// Malformed is set when the server returned a result the client can't
 	// use rather than a JSON-RPC error.
@@ -139,21 +139,46 @@ func (s *Session) executor(serverName string) func(context.Context, llms.ToolCal
 	}
 }
 
+// sealedError is a tools/call error the SDK can't look into: no Unwrap, As
+// or Is reaches what it holds. classify opens it.
+type sealedError struct{ err error }
+
+func (e *sealedError) Error() string { return e.err.Error() }
+
+// sealCallErrors keeps the SDK's CallTool from acting on a call's error, so a
+// call is never resent because of one. Since v1.9.0 CallTool lists the tools
+// again and resends on any error that contains a HeaderMismatch code
+// (ADR-0053, amendment for v1.9.1). That error may not be this call's
+// answer, so the first request may have run; and the SDK's listing bypasses
+// what Tools relies on: listGate and the check for repeated cursors.
+func sealCallErrors(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		res, err := next(ctx, method, req)
+		if err != nil && method == "tools/call" {
+			return nil, &sealedError{err}
+		}
+		return res, err
+	}
+}
+
 // classify sorts an error from the SDK's CallTool into ErrServerError or
 // ErrOutcomeUnknown (ADR-0053). Nothing from the SDK is ErrNotSent.
 //
 // A server error is only a JSON-RPC error that is this call's own matched
-// response: the go-sdk (v1.8.0) returns that as the error its call layer
-// wraps directly ("calling %q: %w"). Every other shape is unknown,
-// including a JSON-RPC error inside an HTTP error response, because the
-// SDK also hands that same error to every call still waiting when it fails
-// the connection (for example when a stream reconnect gets a 404 for an
-// expired session), and those calls may have run. The codes the SDK creates
-// itself are excluded even when they arrive in that shape: -32600 (a stdio
-// read of a message that is neither request nor response, which is handed
-// to every waiting call), -32700, and -32003 to -32005 (its "closing" and
-// "rejected by transport" sentinels).
+// response: the go-sdk (checked on v1.9.1) returns that as the error its
+// call layer wraps directly ("calling %q: %w"). Every other shape is
+// unknown, including a JSON-RPC error inside an HTTP error response or
+// inside the SDK's connection-closed error: the SDK can hand one of those to
+// every call still waiting when the connection fails, and those calls may
+// have run. The codes the SDK creates, or created before v1.9.0, are
+// excluded even when they arrive in that shape: -32600 and -32700 (its read
+// failures), and -32003 to -32005 (its "closing" and "rejected by
+// transport" sentinels).
 func classify(tool string, err error) error {
+	var sealed *sealedError
+	if errors.As(err, &sealed) {
+		err = sealed.err
+	}
 	var we *jsonrpc.Error
 	// Deliberately not errors.As: only the directly wrapped error is this
 	// call's own response.

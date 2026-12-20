@@ -210,7 +210,7 @@ the schema; `Execute` validates them (ADR-0011).
 `Execute` runs under the go-sdk's handler context for the call, which the
 SDK cancels on `notifications/cancelled` and when the session closes. The
 SDK detaches that context from the HTTP request's, so a dropped HTTP
-connection does **not** cancel an in-flight call in v1.8.0: `Execute` runs
+connection does **not** cancel an in-flight call (through v1.9.1): `Execute` runs
 on to completion and its result is discarded. A test pins this. The
 package adds no cancellation of its own (it would need a side channel from
 the HTTP request to the detached handler), so a tool that can run long
@@ -218,14 +218,15 @@ bounds its own work, for example with `context.WithTimeout`. Propagating
 the request's cancellation can be added later without an API change.
 
 Arguments are checked by shape only and reach `Execute` as the bytes the
-client sent, numbers included. One go-sdk v1.8.0 limit applies over HTTP:
+client sent, numbers included. One go-sdk limit (through v1.9.1) applies over HTTP:
 under protocol 2026-07-28 the SDK's `Mcp-Name` header handling (on the
 go-sdk client and in the server transport) decodes the whole `tools/call`
 params, arguments included, into float64 values, so a number outside
 float64's range (`1e1000`) fails the call before `Execute` runs. Integers
 beyond 2^53 still pass through unchanged, as do all numbers over stdio and
 older protocol versions. That's upstream (reported as
-modelcontextprotocol/go-sdk#1534), like the client-side limit in ADR-0049
+modelcontextprotocol/go-sdk#1534, fixed after v1.9.1 and not yet released),
+like the client-side limit in ADR-0049
 §4.4; tests pin both the failure and each pass-through path.
 With `Auth`, the context carries the verified `TokenInfo`, which reaches
 the handler through the SDK's per-request `RequestExtra`, not through

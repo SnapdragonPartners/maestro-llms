@@ -1833,10 +1833,13 @@ always times out, or a long-held bucket row lock, can now take about three
 caller's context ends the wait sooner; a
 COMMIT is no longer sent once the attempt's context has ended, and one that
 is sent and fails is still an unknown outcome, never retried — see
-[ADR-0054](docs/adr/0054-bucket-transient-attempt-timeouts.md); indirect
-`golang.org/x/net` v0.64.0 clears GO-2026-7051 and GO-2026-7052 there; the
-standard library has both and GO-2026-7049, fixed by building with Go
-1.26.12, or 1.27.5 on the 1.27 line; no API or schema change).
+[ADR-0054](docs/adr/0054-bucket-transient-attempt-timeouts.md); dependency
+bumps: `cloud.google.com/go/auth` v0.24.8, `openai-go` v3.111.0 and `genai`
+v1.83.0; indirect `golang.org/x/net` v0.65.0 clears GO-2026-7051 and
+GO-2026-7052 in that module, but the standard library has both and
+GO-2026-7049, and upgrading this module does not fix those: build your app
+with Go 1.26.12, or 1.27.5 on the 1.27 line, because this module's `toolchain`
+line covers only its own builds; no API or schema change).
 
 The separate `mcp` module has its own v0 line, tagged `mcp/vX.Y.Z` and outside
 the stability contract: **mcp/v0.1.0** (`mcpclient` runs an MCP server's

@@ -762,7 +762,11 @@ serves over stdin/stdout without auth.
   `Resource`'s host, so a server on `127.0.0.1` behind a reverse proxy
   that forwards the public `Host` works as is. Set
   `Options.AllowedHosts` to accept exactly the hosts you list on every
-  request instead (loopback hosts aren't implied). A client
+  request instead (loopback hosts aren't implied). A request body is
+  limited to 4 MiB (413) and must arrive within 10 seconds;
+  `Options.MaxBodyBytes` and `Options.BodyReadTimeout` change either. The
+  time limit covers only the body, not the tool call. Set
+  `http.Server.ReadHeaderTimeout` yourself. A client
   that disconnects doesn't cancel a running tool, so a tool that can run
   long should bound its own work. Arguments reach `Execute` as sent, but
   over HTTP with protocol 2026-07-28 the go-sdk rejects a number outside
@@ -1426,7 +1430,7 @@ credentials/host are present (so any subset works).
 | Provider | Key / host (skipped if unset) | Model override (default) |
 |---|---|---|
 | Anthropic | `ANTHROPIC_API_KEY`, else `MAESTRO_ANTHROPIC_API_KEY` | `ANTHROPIC_MODEL` (`claude-haiku-4-5-20251001`); reasoning tests: `ANTHROPIC_THINKING_MODEL` and `ANTHROPIC_BUDGET_MODEL` (both `claude-haiku-4-5-20251001`), `ANTHROPIC_REASONING_MODEL` (`claude-opus-5-5`) |
-| OpenAI | `OPENAI_API_KEY` | `OPENAI_CHAT_MODEL` (`gpt-5.1`), `OPENAI_EMBED_MODEL` (`text-embedding-3-small`), `OPENAI_REASONING_MODEL` (`gpt-5-mini`), `OPENAI_SUMMARY_MODEL` (`gpt-4.1-mini`) |
+| OpenAI | `OPENAI_API_KEY` | `OPENAI_CHAT_MODEL` (`gpt-5.1`), `OPENAI_EMBED_MODEL` (`text-embedding-3-small`), `OPENAI_REASONING_MODEL` (`gpt-5.4-mini`), `OPENAI_SUMMARY_MODEL` (`gpt-4.1-mini`) |
 | Google | `GEMINI_API_KEY`, else `GOOGLE_GENAI_API_KEY` / `GOOGLE_API_KEY` | `GOOGLE_MODEL` (`gemini-3.8-flash`), `GOOGLE_EMBEDDINGS_MODEL` (`gemini-embedding-001`), `GOOGLE_LEVEL_MODEL` (`gemini-3-flash-preview`) |
 | Ollama | local daemon at `OLLAMA_HOST` (`http://localhost:11434`) | `OLLAMA_MODEL` (Makefile defaults `llama3.2:1b`); reasoning test: `OLLAMA_THINK_MODEL` (`gpt-oss:20b`); image test runs only with `OLLAMA_VISION_MODEL` (e.g. `mistral-small3.2`) |
 | vLLM | `MAESTRO_VLLM` (full base URL incl. `/v1`, e.g. `http://my-vllm:8000/v1`); optional `MAESTRO_VLLM_API_KEY` | `MAESTRO_VLLM_MODEL` (defaults to first model `/v1/models` reports) |

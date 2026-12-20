@@ -246,7 +246,7 @@ func (s *Server) MetadataHandler() http.Handler {
 		return nil
 	}
 	doc := s.auth.metadata
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return s.body.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Access-Control-Allow-Origin", "*")
 		h.Set("Access-Control-Allow-Methods", "GET, OPTIONS")
@@ -261,7 +261,7 @@ func (s *Server) MetadataHandler() http.Handler {
 			h.Set("Allow", "GET, HEAD, OPTIONS")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
-	})
+	}))
 }
 
 // MetadataPath is where the app mounts MetadataHandler, at the root of

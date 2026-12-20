@@ -1439,7 +1439,7 @@ credentials/host are present (so any subset works).
 | Provider | Key / host (skipped if unset) | Model override (default) |
 |---|---|---|
 | Anthropic | `ANTHROPIC_API_KEY`, else `MAESTRO_ANTHROPIC_API_KEY` | `ANTHROPIC_MODEL` (`claude-haiku-4-5-20251001`); reasoning tests: `ANTHROPIC_THINKING_MODEL` and `ANTHROPIC_BUDGET_MODEL` (both `claude-haiku-4-5-20251001`), `ANTHROPIC_REASONING_MODEL` (`claude-opus-5-5`) |
-| OpenAI | `OPENAI_API_KEY` | `OPENAI_CHAT_MODEL` (`gpt-5.1`), `OPENAI_EMBED_MODEL` (`text-embedding-3-small`), `OPENAI_REASONING_MODEL` (`gpt-5-mini`), `OPENAI_SUMMARY_MODEL` (`gpt-4.1-mini`) |
+| OpenAI | `OPENAI_API_KEY` | `OPENAI_CHAT_MODEL` (`gpt-5.1`), `OPENAI_EMBED_MODEL` (`text-embedding-3-small`), `OPENAI_REASONING_MODEL` (`gpt-5.4-mini`), `OPENAI_SUMMARY_MODEL` (`gpt-4.1-mini`) |
 | Google | `GEMINI_API_KEY`, else `GOOGLE_GENAI_API_KEY` / `GOOGLE_API_KEY` | `GOOGLE_MODEL` (`gemini-3.8-flash`), `GOOGLE_EMBEDDINGS_MODEL` (`gemini-embedding-001`), `GOOGLE_LEVEL_MODEL` (`gemini-3-flash-preview`) |
 | Ollama | local daemon at `OLLAMA_HOST` (`http://localhost:11434`) | `OLLAMA_MODEL` (Makefile defaults `llama3.2:1b`); reasoning test: `OLLAMA_THINK_MODEL` (`gpt-oss:20b`); image test runs only with `OLLAMA_VISION_MODEL` (e.g. `mistral-small3.2`) |
 | vLLM | `MAESTRO_VLLM` (full base URL incl. `/v1`, e.g. `http://my-vllm:8000/v1`); optional `MAESTRO_VLLM_API_KEY` | `MAESTRO_VLLM_MODEL` (defaults to first model `/v1/models` reports) |
@@ -1816,7 +1816,7 @@ matching `providers.ErrUnsupportedOption` and an unknown ID one matching
 `providers.ErrUnknownProvider`; on Vertex, `BaseURL` is the Private Service
 Connect root without `/v1`; importing `llms/providers` links every provider
 SDK — see [ADR-0048](docs/adr/0048-provider-neutral-constructor.md); purely
-additive, nothing changes for existing callers), and **v1.8.0**
+additive, nothing changes for existing callers), **v1.8.0**
 (**database migration required for `bucket/postgres` users**: apply
 `000002_detached_leases.up.sql` from `postgres.Migrations()` before deploying, or
 `postgres.New` fails with `*postgres.SchemaError` (required v2, found v1);
@@ -1831,7 +1831,24 @@ holder uses `bucket/remote`, a `bucket.Limiter` over the app's own
 detached adjustment applies only while the lease is live; an acquire whose
 outcome is unknown (a lost COMMIT acknowledgement or remote response) is
 never reported as a refusal, which in-process `Acquire` now shares — see
-[ADR-0052](docs/adr/0052-bucket-detached-leases.md); otherwise additive).
+[ADR-0052](docs/adr/0052-bucket-detached-leases.md); otherwise additive),
+and **v1.8.1** (a `bucket/postgres` `Acquire` no longer fails on one attempt
+that hits `OpTimeout` before its COMMIT, when the timeout comes back in a
+form the package recognizes (lib/pq's SQLSTATE `57014` still ends the wait):
+nothing was admitted, so it backs off and tries again, and three such
+attempts in a row end the wait with the last error; so a database that
+always times out, or a long-held bucket row lock, can now take about three
+`OpTimeout`s plus backoff to fail, not one, unless `MaxWait` or the
+caller's context ends the wait sooner; a
+COMMIT is no longer sent once the attempt's context has ended, and one that
+is sent and fails is still an unknown outcome, never retried — see
+[ADR-0054](docs/adr/0054-bucket-transient-attempt-timeouts.md); dependency
+bumps: `cloud.google.com/go/auth` v0.24.8, `openai-go` v3.111.0 and `genai`
+v1.83.0; indirect `golang.org/x/net` v0.65.0 clears GO-2026-7051 and
+GO-2026-7052 in that module, but the standard library has both and
+GO-2026-7049, and upgrading this module does not fix those: build your app
+with Go 1.26.12, or 1.27.5 on the 1.27 line, because this module's `toolchain`
+line covers only its own builds; no API or schema change).
 
 The separate `mcp` module has its own v0 line, tagged `mcp/vX.Y.Z` and outside
 the stability contract: **mcp/v0.1.0** (`mcpclient` runs an MCP server's

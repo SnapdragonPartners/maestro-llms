@@ -1901,9 +1901,11 @@ never makes it send a `tools/call` twice, a result asking for more input is
 a `*CallError` with `Malformed` unless it has `isError`, the client no longer advertises roots,
 redirects to another origin aren't followed by default (an `http.Client`
 with its own `CheckRedirect` decides), most failed HTTP requests no
-longer end a 2026-07-28 session, and numbers in `structuredContent` arrive
-exactly — see the [ADR-0053](docs/adr/0053-mcpclient-meta-and-call-errors.md)
-amendment; still root v1.7.0).
+longer end a 2026-07-28 session (see the
+[ADR-0053](docs/adr/0053-mcpclient-meta-and-call-errors.md) amendment), and
+numbers in `structuredContent` arrive exactly, as
+[ADR-0049 §4.7](docs/adr/0049-mcp-module-and-client.md) records; still root
+v1.7.0).
 
 The separate `otel` module has its own v0 line, tagged `otel/vX.Y.Z` and
 outside the stability contract: **otel/v0.1.0** (`llmotel` exports chat,

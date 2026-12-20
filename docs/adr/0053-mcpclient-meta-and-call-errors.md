@@ -206,21 +206,33 @@ type appears in the API (ADR-0049 §2); `Unwrap` reaches the SDK's error, as
 The three classes and the rules in §2 are unchanged. The SDK's behavior
 under them changed (v1.9.0):
 
-- **A call is never resent because of an error.** v1.9.0's `CallTool` lists
-  the tools again and resends a call when its error contains a
-  `HeaderMismatch` code (-32020) and the tool's `x-mcp-header` annotations
-  have changed. `mcpclient` turns that off: a sending middleware
-  (`sealCallErrors`) hands `CallTool` every `tools/call` error in a wrapper
-  it can't look into, and `classify` opens it. The SDK takes a JSON-RPC
-  error from an HTTP error response without checking its request ID, so the
-  error may not be this call's answer and the first request may have run.
-  Its listing also runs outside `Tools`' gate, so it could overwrite the raw
-  page a concurrent `Tools` call checks (ADR-0049 §4.5), and it follows a
-  repeated cursor forever. After a real mismatch the call fails, as in
-  v1.8.0, and the app calls `Tools` again to pick up the change.
-  The SDK still continues a call whose *result* asks for more input (a
-  multi round-trip request), as in v1.8.0: there the server's own answer asks
-  for the next request.
+- **`Execute` sends at most one `tools/call`.** The SDK can send more on its
+  own, in two ways, and `mcpclient` turns both off: it can't tell whether a
+  repeat is safe, and the app decides that from the error class.
+  - *On an error.* v1.9.0's `CallTool` lists the tools again and resends a
+    call when its error contains a `HeaderMismatch` code (-32020) and the
+    tool's `x-mcp-header` annotations have changed. The SDK takes a JSON-RPC
+    error from an HTTP error response without checking its request ID, so
+    the error may not be this call's answer and the first request may have
+    run. Its listing also runs outside `Tools`' gate, so it could overwrite
+    the raw page a concurrent `Tools` call checks (ADR-0049 §4.5), and it
+    follows a repeated cursor forever. A sending middleware
+    (`sealCallErrors`) hands `CallTool` every `tools/call` error in a wrapper
+    it can't look into, and `classify` opens it. After a real mismatch the
+    call fails, as in v1.8.0. The app calls `Tools` again to pick up the
+    change; if the server gave the listing a cache lifetime, the SDK may
+    still return the old one until that ends, and reconnecting gets a fresh
+    one at once.
+  - *On a result that asks for input* (a multi round-trip request). The SDK
+    answered it and resent the call, and since v1.9.0 does so for a bare
+    `resultType: "input_required"`, even beside `isError: true`, which lost
+    the tool's error. `MultiRoundTrip.Disabled` turns this off. Such a result
+    is now a `*CallError` with `Malformed` set, unless it has `isError`: then
+    it is the tool's error, as any other. The client had no input to give
+    beyond an empty list of roots, so it no longer advertises roots. What is
+    lost, compared with v1.8.0, is a call to a server that needs several
+    rounds without needing input, or that answers "busy" this way: both are
+    errors now. Supporting them would be a new decision.
 - **Most failed HTTP requests fail only their own call** on a session under
   protocol 2026-07-28: an HTTP error status, a connection dropped before or
   during the response, and a JSON response that doesn't decode. Before, a

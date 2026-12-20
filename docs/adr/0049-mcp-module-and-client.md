@@ -298,6 +298,10 @@ not added (MCP asks servers to include a text form of it already). Since
 go-sdk v1.9.0 its numbers are exactly as the server wrote them, and an
 explicit `null` is the text `null`; before, numbers went through float64.
 
+A result that asks the client for more input (`input_required`, input
+requests or a request state) and isn't `isError` is malformed too: this
+client doesn't answer such requests (ADR-0053, amendment for go-sdk v1.9.1).
+
 A block the SDK can't decode, an image or blob with no data (including an
 explicit empty `"blob": ""`) or no MIME type, or an image block whose MIME type isn't `image/*`, makes the result
 malformed: an `Execute` error (§4.6), because it is a

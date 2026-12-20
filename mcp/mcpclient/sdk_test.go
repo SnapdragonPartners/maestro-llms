@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -184,6 +185,77 @@ func TestHeaderMismatchNotResent(t *testing.T) {
 				t.Errorf("error %q doesn't wrap the server's error", err)
 			}
 		})
+	}
+}
+
+// TestInputRequiredNotResent: a result that asks for more input ends the call
+// with one request sent, where the go-sdk would answer and resend. One that
+// also reports a failure is the tool's answer.
+func TestInputRequiredNotResent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		result  string
+		isError bool
+	}{
+		"result type alone":      {result: `"resultType":"input_required","content":[]`},
+		"with content":           {result: `"resultType":"input_required","content":[{"type":"text","text":"partial"}]`},
+		"busy, no requests":      {result: `"resultType":"input_required","inputRequests":{},"content":[]`},
+		"request state":          {result: `"resultType":"input_required","requestState":"s1","content":[]`},
+		"state, no result type":  {result: `"requestState":"s1","content":[{"type":"text","text":"partial"}]`},
+		"roots":                  {result: `"resultType":"input_required","inputRequests":{"r":{"method":"roots/list","params":{}}},"content":[]`},
+		"a tool error":           {result: `"resultType":"input_required","isError":true,"content":[{"type":"text","text":"failed"}]`, isError: true},
+		"a tool error and state": {result: `"resultType":"input_required","requestState":"s1","isError":true,"content":[{"type":"text","text":"failed"}]`, isError: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newServer(nil)
+			ts, calls := statelessServer(t, func() *mcp.Server { return server }, func(w http.ResponseWriter, n int32, id json.RawMessage) bool {
+				if n > 1 {
+					return false // a resend would succeed
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{%s}}`, id, tc.result)
+				return true
+			})
+			ctx := context.Background()
+			sess, echo := httpEcho(ctx, t, ts)
+			newProtocol(t, sess)
+			res, err := echo.Execute(ctx, llms.ToolCall{ID: "1", Name: "echo", Parameters: raw(`{"msg":"x"}`)})
+			if tc.isError {
+				if err != nil || !res.IsError || res.Content != "failed" {
+					t.Errorf("Execute = %+v, %v; want the tool's own error", res, err)
+				}
+			} else {
+				wantClass(t, err, ErrServerError)
+				var ce *CallError
+				if errors.As(err, &ce); !ce.Malformed || !strings.Contains(ce.Message, "more input") {
+					t.Errorf("CallError = %+v", ce)
+				}
+			}
+			if calls.Load() != 1 {
+				t.Errorf("%d calls sent, want 1", calls.Load())
+			}
+		})
+	}
+}
+
+// TestNoCapabilitiesAdvertised: the client has no input to give a server, so
+// it doesn't invite requests for any.
+func TestNoCapabilitiesAdvertised(t *testing.T) {
+	s := newServer(nil, metaTool)
+	sess := connect(t, s, Options{})
+	tools, err := sess.Tools(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := byName(t, tools, "meta").Execute(context.Background(), llms.ToolCall{ID: "1", Name: "meta"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(res.Content), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(meta[mcp.MetaKeyClientCapabilities]); got != "{}" {
+		t.Errorf("client capabilities %s, want {}", got)
 	}
 }
 

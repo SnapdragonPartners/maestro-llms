@@ -12,6 +12,13 @@ import (
 	"github.com/SnapdragonPartners/maestro-llms/llms/toolloop"
 )
 
+// asksForInput reports whether r is a request for input rather than a
+// finished call, whatever else it carries. A tool that says it failed has
+// finished: that is an answer for the model.
+func asksForInput(r *mcp.CallToolResult) bool {
+	return !r.IsError && (r.NeedsInput() || len(r.InputRequests) > 0 || r.RequestState != "")
+}
+
 // Result maps an MCP tool-call result to the loop's result (ADR-0049 §4.7).
 // An error means the result is malformed, a server bug: the caller returns
 // it as an Execute error. Audio is not an error but a model-visible IsError
@@ -19,6 +26,9 @@ import (
 func Result(r *mcp.CallToolResult) (toolloop.ToolResult, error) {
 	if r == nil {
 		return toolloop.ToolResult{}, errors.New("malformed result: nil")
+	}
+	if asksForInput(r) {
+		return toolloop.ToolResult{}, errors.New("malformed result: the server asks for more input to finish the call, which this client doesn't support")
 	}
 	if len(r.Content) == 0 && r.StructuredContent != nil {
 		b, err := json.Marshal(r.StructuredContent)

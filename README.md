@@ -683,9 +683,10 @@ redirect to another origin isn't followed unless your client sets
   `Execute` error is exactly one of `mcpclient.ErrNotSent` (never sent, a
   retry is safe), `mcpclient.ErrServerError` (the server answered; a
   `*mcpclient.CallError` with the JSON-RPC code and message, or with
-  `Malformed` set for a result the client can't use) or
+  `Malformed` set for a result the client can't use, such as one asking for
+  more input) or
   `mcpclient.ErrOutcomeUnknown` (it may have run). When the client can't be
-  sure, it says unknown, never not sent
+  sure, it says unknown, never not sent, and it never resends a call itself
   ([ADR-0053](docs/adr/0053-mcpclient-meta-and-call-errors.md)).
 - **Per-call `_meta`.** `Options.Meta` returns the `_meta` to send with each
   call, read from the `ctx` `Execute` gets (a run ID, an idempotency key).

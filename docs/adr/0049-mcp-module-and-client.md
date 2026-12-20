@@ -294,7 +294,9 @@ pre-call as today (ADR-0041); the client doesn't predict per provider.
 
 A result with no content blocks and a `structuredContent` value gets that
 value as JSON text. When there are content blocks, `structuredContent` is
-not added (MCP asks servers to include a text form of it already).
+not added (MCP asks servers to include a text form of it already). Since
+go-sdk v1.9.0 its numbers are exactly as the server wrote them, and an
+explicit `null` is the text `null`; before, numbers went through float64.
 
 A block the SDK can't decode, an image or blob with no data (including an
 explicit empty `"blob": ""`) or no MIME type, or an image block whose MIME type isn't `image/*`, makes the result

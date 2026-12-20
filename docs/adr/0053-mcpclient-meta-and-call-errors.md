@@ -1,6 +1,6 @@
 # 0053. `mcpclient`: per-call `_meta` and classified call errors
 
-- **Status:** Accepted; the server side (`mcpserver.MetaFromContext`) added by the ADR-0050 amendment for #200 (2026-11-24)
+- **Status:** Accepted; the server side (`mcpserver.MetaFromContext`) added by the ADR-0050 amendment for #200 (2026-11-24); re-verified on go-sdk v1.9.1 (2026-12-20), see the amendment at the end
 - **Date:** 2026-11-23
 
 ## Context
@@ -200,3 +200,41 @@ type appears in the API (ADR-0049 §2); `Unwrap` reaches the SDK's error, as
   session management (404 for a terminated session).
 - go-sdk v1.8.0: `mcp/transport.go` (`call`), `internal/jsonrpc2/conn.go`,
   `mcp/streamable.go` (`Write`, `handleSSE`, `checkResponse`).
+
+## Amendment: go-sdk v1.9.1 (2026-12-20)
+
+The three classes and the rules in §2 are unchanged, and so is the code
+that applies them. The SDK's behavior under them changed (v1.9.0):
+
+- **A failed HTTP request fails only its own call** on a session under
+  protocol 2026-07-28. That covers an HTTP error status, a dropped
+  connection and an undecodable response. Before, a 404 or an undecodable
+  response ended the session: every waiting call failed and later ones were
+  `ErrNotSent`. Now the call is still `ErrOutcomeUnknown`, waiting calls get
+  their answers, and the session stays usable. Sessions under older
+  protocols behave as §2.1 describes.
+- **The SDK may send a call a second time.** When the server refuses a call
+  with `HeaderMismatch` (-32020), the SDK lists the tools again and, only if
+  that tool's `x-mcp-header` annotations have changed, resends the call
+  once. This is accepted: the server's own answer says it refused the first
+  request before running it. The error returned is the second attempt's and
+  is classified like any other. Both requests carry the same app `_meta`
+  keys, so an idempotency key covers a server that refuses wrongly.
+- **An error that ends the connection** now reaches waiting calls inside
+  `mcp.ErrConnectionClosed`, with its cause wrapped beside it. The cause can
+  be a JSON-RPC error, but not one the call layer wraps directly, so §2.2's
+  rule still reports it as unknown.
+- **Codes.** A handler error without a code is now -32603, not 0, so on a
+  v1.9 server `Code` 0 no longer means that. The SDK merged its two
+  "closing" codes into -32004, and no longer hands a bare -32600 to waiting
+  calls. The codes excluded in §2.2 stay excluded: the cost is a server
+  error reported as unknown, which is safe, and servers on older SDKs still
+  send them for their own state.
+- **Redirects.** The SDK follows a redirect only within the same origin
+  (an upgrade from http to https on default ports included) and only if it
+  keeps the method, unless the app's `http.Client` sets `CheckRedirect`. A
+  refused redirect is `ErrOutcomeUnknown`: the first server did receive the
+  call.
+
+`mcpclient/sdk_test.go` pins each of these except the handler code, which
+is the server's to choose.

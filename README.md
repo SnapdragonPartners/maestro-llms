@@ -660,7 +660,9 @@ out := toolloop.Run(ctx, toolloop.Config{
 ```
 
 For a remote server use `mcpclient.StreamableHTTP(url, httpClient)`; the
-`http.Client` carries any credentials, since the package sources none.
+`http.Client` carries any credentials, since the package sources none. A
+redirect to another origin isn't followed unless your client sets
+`CheckRedirect`.
 
 - **Names.** A name the model sees must match `^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$`,
   which every provider accepts. A tool that breaks it is reported, not

@@ -416,7 +416,7 @@ func TestEndToEnd(t *testing.T) {
 
 // TestDroppedConnection pins what the go-sdk does when the HTTP client goes
 // away mid-call (ADR-0050 §3): the package adds no cancellation of its own,
-// and in v1.8.0 the call runs on.
+// and through v1.9.1 the call runs on.
 func TestDroppedConnection(t *testing.T) {
 	started := make(chan struct{})
 	outcome := make(chan string, 1)
@@ -462,7 +462,7 @@ func TestDroppedConnection(t *testing.T) {
 	select {
 	case got := <-outcome:
 		t.Logf("dropped connection: Execute %s", got)
-		// go-sdk v1.8.0 detaches the call from the HTTP request, so a client
+		// The go-sdk (through v1.9.1) detaches the call from the HTTP request, so a client
 		// that goes away does not cancel Execute. If this changes, update
 		// ADR-0050 §3 and the package doc.
 		if got != "ran to completion" {

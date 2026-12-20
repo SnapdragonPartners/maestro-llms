@@ -428,7 +428,7 @@ func TestToolsSnapshot(t *testing.T) {
 	}
 }
 
-// TestHugeArgumentsOverHTTP pins a go-sdk v1.8.0 limit (ADR-0050 §3): under
+// TestHugeArgumentsOverHTTP pins a go-sdk limit through v1.9.1 (ADR-0050 §3): under
 // protocol 2026-07-28 the SDK's Mcp-Name header handling decodes the whole
 // tools/call params, arguments included, into float64 values, so a number
 // beyond float64's range fails before Execute. This test pins the go-sdk
@@ -436,8 +436,8 @@ func TestToolsSnapshot(t *testing.T) {
 // the server transport's. The paths that pass
 // such numbers through unchanged are pinned by TestCallArguments (in
 // memory), TestStdio (stdio) and TestHugeArgumentsOlderProtocol (HTTP,
-// 2025-06-18). Upstream: modelcontextprotocol/go-sdk#1534. If this starts
-// passing, update the ADR and README.
+// 2025-06-18). Upstream: modelcontextprotocol/go-sdk#1534, fixed after
+// v1.9.1. If this starts passing, update the ADR and README.
 func TestHugeArgumentsOverHTTP(t *testing.T) {
 	var mu sync.Mutex
 	var received []string

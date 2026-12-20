@@ -1883,6 +1883,29 @@ client sent with the call, without MCP's own keys, so what `mcpclient`'s
 one reserved-key rule — see the
 [ADR-0050](docs/adr/0050-mcp-server.md) amendment for #200; additive;
 still go-sdk v1.8.0 and root v1.7.0).
+**mcp/v0.4.0** (`mcpserver` bounds request bodies itself: `MaxBodyBytes`,
+4 MiB by default (413 beyond it), and `BodyReadTimeout`, 10 seconds by
+default for the body to arrive (a slower body now gets a 400), around
+`Handler` and `MetadataHandler`, given a `ResponseWriter` that supports
+deadlines (middleware must provide `Unwrap`) — see the
+[ADR-0050](docs/adr/0050-mcp-server.md) amendment for #215;
+`mcpserver.BoundedVerifier` wraps an app's token lookup in limits on what
+made-up bearer tokens can cost (token size, lookup time, shared lookups, a
+rate and concurrency limit that tokens accepted before skip, a one-minute
+cache of rejected tokens), by default without caching accepted tokens, so a revocation takes effect
+on the next lookup (a request that joins one already in flight shares its
+answer) — see
+[ADR-0055](docs/adr/0055-mcpserver-bounded-verifier.md); built on go-sdk
+v1.9.1, where `mcpclient` turns off the SDK's own resends so `Execute`
+never makes it send a `tools/call` twice, a result asking for more input is
+a `*CallError` with `Malformed` unless it has `isError`, the client no longer advertises roots,
+redirects to another origin aren't followed by default (an `http.Client`
+with its own `CheckRedirect` decides), most failed HTTP requests no
+longer end a 2026-07-28 session (see the
+[ADR-0053](docs/adr/0053-mcpclient-meta-and-call-errors.md) amendment), and
+numbers in `structuredContent` arrive exactly, as
+[ADR-0049 §4.7](docs/adr/0049-mcp-module-and-client.md) records; still root
+v1.7.0).
 
 The separate `otel` module has its own v0 line, tagged `otel/vX.Y.Z` and
 outside the stability contract: **otel/v0.1.0** (`llmotel` exports chat,

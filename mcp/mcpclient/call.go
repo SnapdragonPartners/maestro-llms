@@ -139,6 +139,28 @@ func (s *Session) executor(serverName string) func(context.Context, llms.ToolCal
 	}
 }
 
+// sealedError is a tools/call error the SDK can't look into: no Unwrap, As
+// or Is reaches what it holds. classify opens it.
+type sealedError struct{ err error }
+
+func (e *sealedError) Error() string { return e.err.Error() }
+
+// sealCallErrors keeps the SDK's CallTool from acting on a call's error, so a
+// call is never resent because of one. Since v1.9.0 CallTool lists the tools
+// again and resends on any error that contains a HeaderMismatch code
+// (ADR-0053, amendment for v1.9.1). That error may not be this call's
+// answer, so the first request may have run; and the SDK's listing bypasses
+// what Tools relies on: listGate and the check for repeated cursors.
+func sealCallErrors(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		res, err := next(ctx, method, req)
+		if err != nil && method == "tools/call" {
+			return nil, &sealedError{err}
+		}
+		return res, err
+	}
+}
+
 // classify sorts an error from the SDK's CallTool into ErrServerError or
 // ErrOutcomeUnknown (ADR-0053). Nothing from the SDK is ErrNotSent.
 //
@@ -153,6 +175,10 @@ func (s *Session) executor(serverName string) func(context.Context, llms.ToolCal
 // failures), and -32003 to -32005 (its "closing" and "rejected by
 // transport" sentinels).
 func classify(tool string, err error) error {
+	var sealed *sealedError
+	if errors.As(err, &sealed) {
+		err = sealed.err
+	}
 	var we *jsonrpc.Error
 	// Deliberately not errors.As: only the directly wrapped error is this
 	// call's own response.

@@ -114,7 +114,7 @@ func Connect(ctx context.Context, t Transport, opts Options) (*Session, error) {
 	}
 	s := &Session{opts: opts, pages: map[string]rawPage{}, listGate: make(chan struct{}, 1)}
 	client := mcp.NewClient(&mcp.Implementation{Name: implementationName, Version: moduleVersion()}, nil)
-	client.AddSendingMiddleware(s.recordListing)
+	client.AddSendingMiddleware(s.recordListing, sealCallErrors)
 	cs, err := client.Connect(ctx, t.t, nil)
 	if err != nil {
 		return nil, fmt.Errorf("mcpclient: connect: %w", err)

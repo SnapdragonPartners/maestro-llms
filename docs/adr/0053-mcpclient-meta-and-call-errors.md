@@ -203,23 +203,33 @@ type appears in the API (ADR-0049 §2); `Unwrap` reaches the SDK's error, as
 
 ## Amendment: go-sdk v1.9.1 (2026-12-20)
 
-The three classes and the rules in §2 are unchanged, and so is the code
-that applies them. The SDK's behavior under them changed (v1.9.0):
+The three classes and the rules in §2 are unchanged. The SDK's behavior
+under them changed (v1.9.0):
 
-- **A failed HTTP request fails only its own call** on a session under
-  protocol 2026-07-28. That covers an HTTP error status, a dropped
-  connection and an undecodable response. Before, a 404 or an undecodable
-  response ended the session: every waiting call failed and later ones were
-  `ErrNotSent`. Now the call is still `ErrOutcomeUnknown`, waiting calls get
-  their answers, and the session stays usable. Sessions under older
-  protocols behave as §2.1 describes.
-- **The SDK may send a call a second time.** When the server refuses a call
-  with `HeaderMismatch` (-32020), the SDK lists the tools again and, only if
-  that tool's `x-mcp-header` annotations have changed, resends the call
-  once. This is accepted: the server's own answer says it refused the first
-  request before running it. The error returned is the second attempt's and
-  is classified like any other. Both requests carry the same app `_meta`
-  keys, so an idempotency key covers a server that refuses wrongly.
+- **A call is never resent because of an error.** v1.9.0's `CallTool` lists
+  the tools again and resends a call when its error contains a
+  `HeaderMismatch` code (-32020) and the tool's `x-mcp-header` annotations
+  have changed. `mcpclient` turns that off: a sending middleware
+  (`sealCallErrors`) hands `CallTool` every `tools/call` error in a wrapper
+  it can't look into, and `classify` opens it. The SDK takes a JSON-RPC
+  error from an HTTP error response without checking its request ID, so the
+  error may not be this call's answer and the first request may have run.
+  Its listing also runs outside `Tools`' gate, so it could overwrite the raw
+  page a concurrent `Tools` call checks (ADR-0049 §4.5), and it follows a
+  repeated cursor forever. After a real mismatch the call fails, as in
+  v1.8.0, and the app calls `Tools` again to pick up the change.
+  The SDK still continues a call whose *result* asks for more input (a
+  multi round-trip request), as in v1.8.0: there the server's own answer asks
+  for the next request.
+- **Most failed HTTP requests fail only their own call** on a session under
+  protocol 2026-07-28: an HTTP error status, a connection dropped before or
+  during the response, and a JSON response that doesn't decode. Before, a
+  404 or an undecodable response ended the session: every waiting call
+  failed and later ones were `ErrNotSent`. Now the call is still
+  `ErrOutcomeUnknown`, waiting calls get their answers, and the session
+  stays usable. This isn't a promise about every failure: a response with an
+  unexpected content type, for one, still ends the session. Sessions under
+  older protocols behave as §2.1 describes.
 - **An error that ends the connection** now reaches waiting calls inside
   `mcp.ErrConnectionClosed`, with its cause wrapped beside it. The cause can
   be a JSON-RPC error, but not one the call layer wraps directly, so §2.2's

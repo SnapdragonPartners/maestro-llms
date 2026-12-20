@@ -82,6 +82,7 @@ func TestFailedRequestKeepsSession(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Content-Length", "100")
 			_, _ = io.WriteString(w, `{"jsonrpc":`)
+			_ = http.NewResponseController(w).Flush() // or the client sees no headers either
 			panic(http.ErrAbortHandler)
 		},
 	} {
@@ -123,54 +124,44 @@ func TestFailedRequestKeepsSession(t *testing.T) {
 	}
 }
 
-// TestHeaderMismatchResend: the one case in which the go-sdk sends a call
-// twice. The server refused it over its Mcp-Param headers, and the tool's
-// header annotations have changed since they were listed.
-func TestHeaderMismatchResend(t *testing.T) {
-	const (
-		plain     = `{"type":"object","properties":{"region":{"type":"string"}}}`
-		annotated = `{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}`
-	)
-	refuse := func(w http.ResponseWriter, id json.RawMessage) bool {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":%d,"message":"header mismatch"}}`, id, mcp.CodeHeaderMismatch)
-		return true
-	}
-	cases := []struct {
-		want       error // nil: the call succeeds
-		name       string
-		after      string // the tool's schema once the first call was refused
-		calls, ran int32
-		failSecond bool
-	}{
-		{name: "annotations changed", after: annotated, calls: 2, ran: 1},
-		{name: "annotations unchanged", after: plain, calls: 1, want: ErrOutcomeUnknown},
-		{name: "second send fails", after: annotated, failSecond: true, calls: 2, want: ErrOutcomeUnknown},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var ran atomic.Int32
+// TestHeaderMismatchNotResent: a call is sent once, even when the server
+// answers with the code on which the go-sdk lists the tools again and
+// resends. The SDK would do so here: the tool's header annotations have
+// changed since they were listed.
+func TestHeaderMismatchNotResent(t *testing.T) {
+	for name, wrongID := range map[string]bool{"this call's ID": false, "another ID": true} {
+		t.Run(name, func(t *testing.T) {
+			var ran, lists atomic.Int32
 			server := func(schema string) *mcp.Server {
 				s := mcp.NewServer(&mcp.Implementation{Name: "s", Version: "v0"}, nil)
 				s.AddTool(&mcp.Tool{Name: "t", InputSchema: raw(schema)}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 					ran.Add(1)
 					return textResult("ran"), nil
 				})
+				s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+					return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+						if method == "tools/list" {
+							lists.Add(1)
+						}
+						return next(ctx, method, req)
+					}
+				})
 				return s
 			}
 			var current atomic.Pointer[mcp.Server]
-			current.Store(server(plain))
+			current.Store(server(`{"type":"object","properties":{"region":{"type":"string"}}}`))
 			ts, calls := statelessServer(t, current.Load, func(w http.ResponseWriter, n int32, id json.RawMessage) bool {
-				switch {
-				case n == 1:
-					current.Store(server(tc.after))
-					return refuse(w, id)
-				case tc.failSecond:
-					w.WriteHeader(http.StatusInternalServerError)
-					return true
+				if n > 1 {
+					return false
 				}
-				return false
+				current.Store(server(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}`))
+				if wrongID {
+					id = raw("99999")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":%d,"message":"header mismatch"}}`, id, mcp.CodeHeaderMismatch)
+				return true
 			})
 			ctx := context.Background()
 			sess, err := Connect(ctx, StreamableHTTP(ts.URL, ts.Client()), Options{})
@@ -184,16 +175,39 @@ func TestHeaderMismatchResend(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, err = byName(t, tools, "t").Execute(ctx, llms.ToolCall{ID: "1", Name: "t", Parameters: raw(`{"region":"us"}`)})
-			if tc.want == nil && err != nil {
-				t.Errorf("Execute: %v", err)
+			wantClass(t, err, ErrOutcomeUnknown)
+			if calls.Load() != 1 || lists.Load() != 1 || ran.Load() != 0 {
+				t.Errorf("%d calls, %d listings, ran %d times; want 1, 1 (from Tools) and 0", calls.Load(), lists.Load(), ran.Load())
 			}
-			if tc.want != nil {
-				wantClass(t, err, tc.want)
-			}
-			if calls.Load() != tc.calls || ran.Load() != tc.ran {
-				t.Errorf("%d requests, ran %d times; want %d and %d", calls.Load(), ran.Load(), tc.calls, tc.ran)
+			var rpc *jsonrpc.Error
+			if !errors.As(err, &rpc) || rpc.Code != mcp.CodeHeaderMismatch {
+				t.Errorf("error %q doesn't wrap the server's error", err)
 			}
 		})
+	}
+}
+
+// TestUnexpectedContentTypeEndsSession: not every bad response is kept to
+// its call. The SDK treats one it can't read at all as a broken connection.
+func TestUnexpectedContentTypeEndsSession(t *testing.T) {
+	server := newServer(nil)
+	ts, calls := statelessServer(t, func() *mcp.Server { return server }, func(w http.ResponseWriter, _ int32, _ json.RawMessage) bool {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "hello")
+		return true
+	})
+	ctx := context.Background()
+	sess, echo := httpEcho(ctx, t, ts)
+	newProtocol(t, sess)
+	call := llms.ToolCall{ID: "1", Name: "echo", Parameters: raw(`{"msg":"x"}`)}
+	_, err := echo.Execute(ctx, call)
+	wantClass(t, err, ErrOutcomeUnknown)
+	_, err = echo.Execute(ctx, call)
+	if got := class(t, err); errors.Is(got, ErrServerError) {
+		t.Errorf("error %q is %v", err, got)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("%d calls reached the server, want 1", calls.Load())
 	}
 }
 

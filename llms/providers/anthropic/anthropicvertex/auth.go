@@ -35,9 +35,10 @@ import (
 // HTTP client built with no credentials (its base transport, client
 // certificates when enabled, OpenTelemetry, no redirects followed), plus
 // the quota project header the SDK's client sent, which with a token source
-// came only from GOOGLE_CLOUD_QUOTA_PROJECT.
-func authClient(c *http.Client, creds *auth.Credentials) (*http.Client, error) {
-	t := &authTransport{creds: creds, slot: make(chan struct{}, 1), universe: configuredUniverse()}
+// came only from GOOGLE_CLOUD_QUOTA_PROJECT. Credentials must belong to
+// universe, New's one reading of configuredUniverse.
+func authClient(c *http.Client, creds *auth.Credentials, universe string) (*http.Client, error) {
+	t := &authTransport{creds: creds, slot: make(chan struct{}, 1), universe: universe}
 	var out http.Client
 	if c != nil {
 		out = *c
@@ -72,7 +73,8 @@ func authClient(c *http.Client, creds *auth.Credentials) (*http.Client, error) {
 //     maps to different hosts;
 //   - a trailing dot is significant ("proxy.example." is absolute,
 //     "proxy.example" may resolve through a search domain);
-//   - IP addresses are compared as written (127.1 and 127.0.0.1 differ);
+//   - IP addresses are compared as written (127.1 and 127.0.0.1 differ),
+//     and an IPv6 zone (an interface name) byte for byte;
 //   - ports are compared as written once defaulted (0443 and 443 differ).
 func sameOriginURL(a, b *url.URL) bool {
 	if !strings.EqualFold(a.Scheme, b.Scheme) {
@@ -96,6 +98,11 @@ func sameOriginURL(a, b *url.URL) bool {
 func sameHost(a, b string) bool {
 	if a == b {
 		return true
+	}
+	// An IPv6 zone names an interface, and interface names are
+	// case-sensitive, so a scoped address is compared byte for byte only.
+	if strings.Contains(a, "%") || strings.Contains(b, "%") {
+		return false
 	}
 	return isASCII(a) && isASCII(b) && strings.EqualFold(a, b)
 }

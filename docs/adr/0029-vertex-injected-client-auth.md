@@ -208,7 +208,9 @@ setup otherwise unchanged:
   is compared only byte for byte, since Unicode case folding can equate
   names that IDNA maps to different hosts; a trailing dot is significant
   (an absolute name and one resolved through a search domain can differ);
-  IP addresses are compared as written. It then defers to the
+  IP addresses are compared as written, and a scoped IPv6 address (with a
+  zone, which names a case-sensitive interface) only byte for byte. It
+  then defers to the
   injected client's own policy (or net/http's default of 10 redirects).
   It reads `via`, the history net/http itself keeps, so it holds even when
   a custom transport's redirect response doesn't name its request. The
@@ -218,7 +220,8 @@ setup otherwise unchanged:
   stricter than before.
 - **The universe checks are Google's.** The configured universe is read as
   Google's clients read it: `GOOGLE_CLOUD_UNIVERSE_DOMAIN`, else
-  `googleapis.com`.
+  `googleapis.com`. `New` reads it once and gives that value to both checks
+  below, so a concurrent change to the variable can't make them disagree.
   - Credentials from another universe than the configured one are refused
     per request, before a token is fetched. The SDK's default client
     refused a mismatch the same way (at least with Google's new auth
@@ -289,7 +292,7 @@ setup otherwise unchanged:
     `TestAbandonedDomainLookupFetchesNoToken`, `TestSameOriginURL`
     (normalized origins, through the redirect policy),
     `TestUniverseDomainChecked` (configured and default universe),
-    `TestNonDefaultUniverseNeedsBaseURL`,
+    `TestNonDefaultUniverseNeedsBaseURL`, `TestAuthClientUsesGivenUniverse`,
     `TestDefaultClientKeepsGoogleTransport` (an internal test on the client
     itself: trace context propagated on the default client, not added to an
     injected one; through `New` the Anthropic SDK's own telemetry would

@@ -53,7 +53,7 @@ func TestDefaultClientKeepsGoogleTransport(t *testing.T) {
 		{"default client", nil, true},
 		{"injected client", &http.Client{Transport: http.DefaultTransport}, false},
 	} {
-		c, err := authClient(tc.hc, creds)
+		c, err := authClient(tc.hc, creds, defaultUniverse)
 		if err != nil {
 			t.Fatalf("%s: authClient: %v", tc.name, err)
 		}
@@ -76,7 +76,8 @@ func TestDefaultClientKeepsGoogleTransport(t *testing.T) {
 // Redirect origins compare scheme, host name and effective port, so a
 // same-origin redirect written another way is allowed (Codex round 3), and
 // anything not certainly the same host is refused (Codex round 4: Unicode
-// case folding, trailing dots, alternative IP spellings).
+// case folding, trailing dots, alternative IP spellings; round 5: IPv6
+// zones, which name case-sensitive interfaces).
 func TestSameOriginURL(t *testing.T) {
 	for _, tc := range []struct {
 		from, to string
@@ -92,6 +93,10 @@ func TestSameOriginURL(t *testing.T) {
 		{"https://127.0.0.1/a", "https://127.1/b", false},
 		{"https://proxy.example:0443/a", "https://proxy.example/b", false},
 		{"https://[::A]/a", "https://[::a]/b", true},
+		{"https://[fe80::1%25lan]/a", "https://[fe80::1%25lan]/b", true},
+		{"https://[fe80::1%25lan]/a", "https://[fe80::1%25LAN]/b", false},
+		{"https://[FE80::1%25lan]/a", "https://[fe80::1%25lan]/b", false},
+		{"https://[fe80::1%25lan]/a", "https://[fe80::1]/b", false},
 		{"http://proxy.example:80/a", "http://proxy.example/b", true},
 		{"HTTPS://proxy.example/a", "https://proxy.example/b", true},
 		{"https://[::1]:443/a", "https://[::1]/b", true},
@@ -123,5 +128,35 @@ func TestSameOriginURL(t *testing.T) {
 		if !tc.same && (!errors.Is(err, errCrossOriginRedirect) || called) {
 			t.Errorf("%s -> %s: policy err %v, caller's policy called %v; want the refusal first", tc.from, tc.to, err, called)
 		}
+	}
+}
+
+// authClient checks credentials against the universe it is given, New's
+// single reading, not a fresh one: a change to GOOGLE_CLOUD_UNIVERSE_DOMAIN
+// after New can't make the transport accept another universe's credentials
+// on an endpoint New approved for googleapis.com (Codex round 5).
+func TestAuthClientUsesGivenUniverse(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "other.test")
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "{}")
+	}))
+	t.Cleanup(srv.Close)
+	creds := auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider:          fixedToken{},
+		UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) { return "other.test", nil }),
+	})
+	c, err := authClient(nil, creds, defaultUniverse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
+	if resp, err := c.Do(req); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("credentials from other.test were accepted for googleapis.com")
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("server received %d requests, want none", n)
 	}
 }

@@ -149,10 +149,13 @@ func New(opts ...Option) (*anthropic.Client, error) {
 	// endpoint the app names (WithBaseURL); otherwise refuse before any
 	// token is fetched, as Google's clients refuse an endpoint outside the
 	// configured universe.
-	if u := configuredUniverse(); u != defaultUniverse && s.baseURL == "" {
-		return nil, cfgErr("GOOGLE_CLOUD_UNIVERSE_DOMAIN is " + u + ", but the Vertex regional endpoints are in " + defaultUniverse + "; set WithBaseURL to an endpoint in that universe")
+	// The universe is read once, so the endpoint check and the credential
+	// check can't see different values.
+	universe := configuredUniverse()
+	if universe != defaultUniverse && s.baseURL == "" {
+		return nil, cfgErr("GOOGLE_CLOUD_UNIVERSE_DOMAIN is " + universe + ", but the Vertex regional endpoints are in " + defaultUniverse + "; set WithBaseURL to an endpoint in that universe")
 	}
-	hc, err := authClient(s.httpClient, s.creds)
+	hc, err := authClient(s.httpClient, s.creds, universe)
 	if err != nil {
 		return nil, &llms.ProviderError{
 			Provider: providerName, Kind: llms.ErrorKindConfig,

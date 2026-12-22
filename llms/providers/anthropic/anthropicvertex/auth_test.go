@@ -650,7 +650,7 @@ func TestNonDefaultUniverseNeedsBaseURL(t *testing.T) {
 }
 
 // The injected client's Timeout still applies: the copy the package sends
-// through keeps it (buggrit f-abbcfc). The error is net/http's own client
+// through keeps it (buggrit f-abbcfc). The error is net/http's client
 // timeout, wherever the 50 ms ran out (no assumption that the request got
 // as far as the server).
 func TestInjectedClientTimeoutKept(t *testing.T) {
@@ -665,7 +665,11 @@ func TestInjectedClientTimeoutKept(t *testing.T) {
 	// Timeout was lost.
 	err := completeWithin(t, context.Background(), vertexClient(t, srv.URL, staticCreds(), hc))
 	var ue *url.Error
-	if !errors.As(err, &ue) || !ue.Timeout() || !strings.Contains(ue.Error(), "Client.Timeout exceeded") {
+	// The request's context has no deadline, so a timeout *url.Error can
+	// only come from the client's Timeout. (Its "Client.Timeout exceeded"
+	// text isn't checked: net/http omits it when its deadline wins the race
+	// with its own timer.)
+	if !errors.As(err, &ue) || !ue.Timeout() {
 		t.Fatalf("got %v, want net/http's client timeout in the chain", err)
 	}
 }

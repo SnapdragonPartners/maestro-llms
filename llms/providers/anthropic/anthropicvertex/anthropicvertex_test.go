@@ -154,9 +154,9 @@ func TestNewConfigValidation(t *testing.T) {
 	}
 }
 
-// The app-supplied *auth.Credentials must be what signs requests: the
-// adapter converts them for the Anthropic Vertex SDK (ADR-0027), so with no
-// PSC client the SDK's own oauth2 client sends the caller's token.
+// The app-supplied *auth.Credentials must be what signs requests (ADR-0027):
+// with no PSC client, the package's own client sends the caller's token, and
+// the caller's credentials are not mutated (ADR-0029, #214).
 func TestAuthCredentialsSignRequests(t *testing.T) {
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -166,10 +166,11 @@ func TestAuthCredentialsSignRequests(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	creds := staticCreds()
 	c, err := anthropicvertex.New(
 		anthropicvertex.WithVertex("proj-1", "us-central1"),
 		anthropicvertex.WithModel("claude-x"),
-		anthropicvertex.WithCredentials(staticCreds()),
+		anthropicvertex.WithCredentials(creds),
 		anthropicvertex.WithBaseURL(srv.URL),
 	)
 	if err != nil {
@@ -182,6 +183,9 @@ func TestAuthCredentialsSignRequests(t *testing.T) {
 	}
 	if gotAuth != "Bearer test-token" {
 		t.Fatalf("Authorization = %q, want the caller's token", gotAuth)
+	}
+	if _, ok := creds.TokenProvider.(staticToken); !ok {
+		t.Fatalf("the caller's credentials were mutated: TokenProvider is now %T", creds.TokenProvider)
 	}
 }
 

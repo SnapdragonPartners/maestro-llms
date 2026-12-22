@@ -432,20 +432,20 @@ func TestRedirectsKeepTheToken(t *testing.T) {
 	})
 }
 
-// The default client sends the quota project the SDK's client sent:
-// GOOGLE_CLOUD_QUOTA_PROJECT, else the credentials JSON's quota_project_id.
-// An injected client gets none, as before (Codex round 1).
+// The default client sends the quota project the SDK's client sent, which
+// with a token source came only from GOOGLE_CLOUD_QUOTA_PROJECT, never the
+// credentials JSON. An injected client gets none, as before (Codex rounds 1
+// and 2).
 func TestQuotaProjectHeader(t *testing.T) {
 	credsJSON := []byte(`{"type":"authorized_user","quota_project_id":"json-quota"}`)
 	for _, tc := range []struct {
 		name, env, want string
-		json            []byte
 		injected        bool
 	}{
 		{name: "none", want: ""},
-		{name: "from JSON", json: credsJSON, want: "json-quota"},
-		{name: "env wins", env: "env-quota", json: credsJSON, want: "env-quota"},
-		{name: "injected client", env: "env-quota", json: credsJSON, injected: true, want: ""},
+		{name: "JSON only is not sent", want: ""},
+		{name: "env", env: "env-quota", want: "env-quota"},
+		{name: "injected client", env: "env-quota", injected: true, want: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("GOOGLE_CLOUD_QUOTA_PROJECT", tc.env)
@@ -460,7 +460,7 @@ func TestQuotaProjectHeader(t *testing.T) {
 			if tc.injected {
 				hc = &http.Client{Transport: http.DefaultTransport}
 			}
-			creds := auth.NewCredentials(&auth.CredentialsOptions{TokenProvider: staticToken{}, JSON: tc.json})
+			creds := auth.NewCredentials(&auth.CredentialsOptions{TokenProvider: staticToken{}, JSON: credsJSON})
 			if _, err := vertexClient(t, srv.URL, creds, hc).Complete(context.Background(), hi()); err != nil {
 				t.Fatalf("Complete: %v", err)
 			}
@@ -468,5 +468,77 @@ func TestQuotaProjectHeader(t *testing.T) {
 				t.Fatalf("X-Goog-User-Project = %q, want %q", g, tc.want)
 			}
 		})
+	}
+}
+
+// blockingDomain is a universe-domain lookup that blocks until release is
+// closed, ignoring its context, then answers googleapis.com.
+type blockingDomain struct{ release chan struct{} }
+
+func (b blockingDomain) GetProperty(context.Context) (string, error) {
+	<-b.release
+	return "googleapis.com", nil
+}
+
+// countingToken counts its calls.
+type countingToken struct{ calls atomic.Int32 }
+
+func (c *countingToken) Token(context.Context) (*auth.Token, error) {
+	c.calls.Add(1)
+	return &auth.Token{Value: "counted"}, nil
+}
+
+// A lookup abandoned during the universe-domain check doesn't go on to
+// fetch a token with its ended context (Codex round 2).
+func TestAbandonedDomainLookupFetchesNoToken(t *testing.T) {
+	srv, _, _ := countingServer(t)
+	dom := blockingDomain{release: make(chan struct{})}
+	tp := &countingToken{}
+	c := vertexClient(t, srv.URL, auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider: tp, UniverseDomainProvider: dom,
+	}), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := completeWithin(t, ctx, c); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want a deadline", err)
+	}
+	close(dom.release)
+	// Takes its turn after the abandoned lookup ends.
+	if err := completeWithin(t, context.Background(), c); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if n := tp.calls.Load(); n != 1 {
+		t.Fatalf("token fetched %d times, want 1 (only the live request)", n)
+	}
+}
+
+// bareRedirectRT answers requests to from with a 307 to to whose Response
+// carries no Request, as a custom RoundTripper may; other requests go to
+// http.DefaultTransport.
+type bareRedirectRT struct{ from, to string }
+
+func (b bareRedirectRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	if "http://"+r.URL.Host == b.from {
+		return &http.Response{
+			StatusCode: http.StatusTemporaryRedirect,
+			Header:     http.Header{"Location": []string{b.to + r.URL.Path}},
+			Body:       http.NoBody,
+		}, nil
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// The cross-origin refusal holds even when the transport's redirect
+// response doesn't name its request (Codex round 2).
+func TestBareRedirectResponseRefused(t *testing.T) {
+	other, otherHits, _ := countingServer(t)
+	from := "http://127.0.0.1:1" // never dialed: the transport answers it
+	hc := &http.Client{Transport: bareRedirectRT{from: from, to: other.URL}}
+	_, err := vertexClient(t, from, staticCreds(), hc).Complete(context.Background(), hi())
+	if err == nil || !strings.Contains(err.Error(), "redirect to another origin") {
+		t.Fatalf("got %v, want the cross-origin refusal", err)
+	}
+	if n := otherHits.Load(); n != 0 {
+		t.Fatalf("the redirect target received %d requests, want none", n)
 	}
 }

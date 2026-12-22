@@ -2,7 +2,6 @@ package anthropicvertex
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,62 +12,79 @@ import (
 	"cloud.google.com/go/auth/httptransport"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
+	"google.golang.org/api/option"
+	htransport "google.golang.org/api/transport/http"
 )
 
 // authClient returns the client that sends every Vertex request, replacing
 // the one vertex.WithCredentials builds, whose oauth2 transport fetched
 // tokens through golang.org/x/oauth2's context-free TokenSource, so a
 // stalled fetch ignored the request's deadline and cancellation (#214,
-// ADR-0029 amendment).
+// ADR-0029 amendment). creds are only read, never mutated or wrapped: a
+// provider caches tokens if it chooses to (credentials.DetectDefault's do).
 //
 // With an injected client c it is a shallow copy of c whose transport
 // attaches creds' token over c's own transport (or http.DefaultTransport);
-// c keeps its Timeout, Jar and CheckRedirect and is not mutated (ADR-0029).
-// With none it is what the SDK's client was: no redirects followed, and the
-// quota project header from GOOGLE_CLOUD_QUOTA_PROJECT or the credentials'
-// JSON. creds are only read, never mutated or wrapped: a provider caches
-// tokens if it chooses to (credentials.DetectDefault's do).
-func authClient(c *http.Client, creds *auth.Credentials) *http.Client {
+// c keeps its Timeout and Jar, its CheckRedirect still decides redirects,
+// and it is not mutated (ADR-0029).
+//
+// With none it is the SDK's client without its authentication: Google's
+// HTTP client built with no credentials (its base transport, client
+// certificates when enabled, OpenTelemetry, no redirects followed), plus
+// the quota project header the SDK's client sent, which with a token source
+// came only from GOOGLE_CLOUD_QUOTA_PROJECT.
+func authClient(c *http.Client, creds *auth.Credentials) (*http.Client, error) {
 	t := &authTransport{creds: creds, slot: make(chan struct{}, 1)}
 	var out http.Client
 	if c != nil {
 		out = *c
 		t.base = c.Transport
 	} else {
-		out.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		t.quota = quotaProject(creds)
+		// No network call: construction reads only settings, the
+		// environment and the client-certificate configuration.
+		g, _, err := htransport.NewClient(context.Background(), option.WithoutAuthentication())
+		if err != nil {
+			return nil, err //nolint:wrapcheck // New wraps it in a config error
+		}
+		out = *g
+		t.base = g.Transport
+		t.quota = os.Getenv("GOOGLE_CLOUD_QUOTA_PROJECT")
 	}
 	if t.base == nil {
 		t.base = http.DefaultTransport
 	}
 	out.Transport = t
-	return &out
+	out.CheckRedirect = sameOrigin(out.CheckRedirect)
+	return &out, nil
 }
 
-// quotaProject is the quota project the SDK's own client sent
-// (google.golang.org/api's GetQuotaProject): GOOGLE_CLOUD_QUOTA_PROJECT,
-// else the credentials JSON's quota_project_id. It reads no network.
-func quotaProject(creds *auth.Credentials) string {
-	if env := os.Getenv("GOOGLE_CLOUD_QUOTA_PROJECT"); env != "" {
-		return env
+// errCrossOriginRedirect refuses a redirect to another origin: the
+// transport attaches the token to every request it sends, so net/http's
+// own stripping of Authorization on such a redirect can't protect it.
+var errCrossOriginRedirect = errors.New("anthropicvertex: refusing to follow a redirect to another origin with the Google token")
+
+// sameOrigin wraps a client's redirect policy (nil = net/http's default)
+// with a refusal of redirects to another scheme or host than the first
+// request's. It uses the client's own redirect history (via), which
+// net/http keeps whatever the transport returns.
+func sameOrigin(next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 && (via[0].URL.Scheme != req.URL.Scheme || via[0].URL.Host != req.URL.Host) {
+			return errCrossOriginRedirect
+		}
+		if next != nil {
+			return next(req, via)
+		}
+		if len(via) >= 10 { // net/http's default policy
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
 	}
-	var v struct {
-		QuotaProject string `json:"quota_project_id"`
-	}
-	if err := json.Unmarshal(creds.JSON(), &v); err != nil {
-		return ""
-	}
-	return v.QuotaProject
 }
 
 // universeDomain is the only universe the Vertex endpoints serve: the
 // default one, which httptransport also requires when none is configured.
 const universeDomain = "googleapis.com"
-
-// errCrossOriginRedirect refuses to send a redirected request to another
-// origin: the transport would attach the token to it, which net/http's own
-// stripping of sensitive headers on such a redirect can't prevent.
-var errCrossOriginRedirect = errors.New("anthropicvertex: refusing to follow a redirect to another origin with the Google token")
 
 // authTransport attaches a bearer token fetched under the request's context,
 // after checking the credentials belong to the googleapis.com universe, as
@@ -84,7 +100,7 @@ type authTransport struct {
 }
 
 func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	tok, err := t.token(req)
+	tok, err := t.lookup(req.Context())
 	if err != nil {
 		// A RoundTripper must close the body, even on error.
 		if req.Body != nil {
@@ -98,23 +114,6 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		req2.Header.Set("X-Goog-User-Project", t.quota)
 	}
 	return t.base.RoundTrip(req2) //nolint:wrapcheck // a RoundTripper returns its base's errors as they are
-}
-
-func (t *authTransport) token(req *http.Request) (*auth.Token, error) {
-	if crossOrigin(req) {
-		return nil, errCrossOriginRedirect
-	}
-	return t.lookup(req.Context())
-}
-
-// crossOrigin reports whether req follows a redirect from a request to
-// another scheme or host.
-func crossOrigin(req *http.Request) bool {
-	first := req
-	for first.Response != nil && first.Response.Request != nil {
-		first = first.Response.Request
-	}
-	return first.URL.Scheme != req.URL.Scheme || first.URL.Host != req.URL.Host
 }
 
 // lookupResult is how a lookup ended: a token, an error, or a panic,
@@ -186,13 +185,22 @@ func (t *authTransport) run(ctx context.Context, done chan<- lookupResult) {
 	returned = true
 }
 
+// resolve checks ctx before each call into the credentials, so a lookup the
+// request abandoned (its context ended) starts nothing more, and frees the
+// slot as soon as the call in progress returns.
 func (t *authTransport) resolve(ctx context.Context) lookupResult {
+	if err := ctx.Err(); err != nil {
+		return lookupResult{err: err}
+	}
 	ud, err := t.creds.UniverseDomain(ctx)
 	if err != nil {
 		return lookupResult{err: err}
 	}
 	if ud != universeDomain {
 		return lookupResult{err: fmt.Errorf("anthropicvertex: the credentials' universe domain is %q; Vertex AI here needs %q", ud, universeDomain)}
+	}
+	if err = ctx.Err(); err != nil {
+		return lookupResult{err: err}
 	}
 	tok, err := t.creds.Token(ctx)
 	return lookupResult{tok: tok, err: err}

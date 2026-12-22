@@ -142,23 +142,37 @@ setup otherwise unchanged:
   applied last, and the client passed is never the `http.DefaultClient`
   pointer. Its transport is a small auth transport over the base transport.
   - **With an injected client** it is a shallow copy of that client, which
-    is never mutated and keeps its `Timeout`, `Jar` and `CheckRedirect`;
-    the base transport is the client's own, or `http.DefaultTransport`.
-  - **With none** it is what the SDK's client was: it follows no redirects
-    (`http.ErrUseLastResponse`) and sends `X-Goog-User-Project` from
-    `GOOGLE_CLOUD_QUOTA_PROJECT`, else the credentials JSON's
-    `quota_project_id` (google.golang.org/api's `GetQuotaProject`, which
-    the SDK's client used). An injected client gets no quota header, as
-    before (the SDK's `authorizeClient` added none; `google` adds one: the
-    difference predates this amendment and is left alone so that a bug fix
-    doesn't move billing).
+    is never mutated and keeps its `Timeout` and `Jar`, and whose
+    `CheckRedirect` still decides redirects (inside the origin check
+    below); the base transport is the client's own, or
+    `http.DefaultTransport`, used as given, as the SDK's `authorizeClient`
+    used it.
+  - **With none** it is the SDK's client without its authentication. The
+    SDK built it with google.golang.org/api's `transport/http.NewClient`
+    and the token source; the package calls the same constructor with
+    `option.WithoutAuthentication()` and puts its auth transport on top. So
+    the client keeps Google's base transport, its client-certificate (mTLS)
+    setup when enabled, its OpenTelemetry layer (`otelhttp`, which
+    propagates trace context) and its no-redirect policy. Construction
+    reads settings, the environment and the certificate configuration, and
+    makes no network call.
+  - **Quota project:** with authentication off, Google's transport sends no
+    quota header, so the auth transport adds `X-Goog-User-Project` from
+    `GOOGLE_CLOUD_QUOTA_PROJECT`, the only source the SDK's client had
+    (with only a token source, google.golang.org/api's `GetQuotaProject`
+    saw no credentials JSON). An injected client gets none, as before (the
+    SDK's `authorizeClient` added none; `google` adds one from the
+    credentials: the difference predates this amendment and is left alone
+    so that a bug fix doesn't move billing).
 - **The token is fetched under `req.Context()`, and the request stops
   waiting when it ends.** The universe-domain check and the token fetch run
   in a goroutine, and the transport returns the context's error as soon as
   the context ends, whether the fetch is slow or a lock it waits on is (the
   auth library's token cache and its metadata-server universe-domain
   lookup each hold a mutex across their fetch). The lookup is abandoned,
-  not cancelled. Nothing has been sent, so abandoning it can't duplicate a
+  not cancelled, and it checks the context before each call into the
+  credentials, so an abandoned lookup starts nothing more (no token fetch
+  after a universe-domain check that outlived the request). Nothing has been sent, so abandoning it can't duplicate a
   request, and the error is the context's own (`DeadlineExceeded` → a
   retryable timeout `*ProviderError`, `Canceled` as is, per
   `apierr.Classify`). A context already ended starts no lookup.
@@ -185,11 +199,15 @@ setup otherwise unchanged:
 - **The token never follows a redirect to another origin.** The transport
   attaches the token to each request it sends, and net/http's stripping of
   `Authorization` on a cross-origin redirect happens before the transport,
-  so it can't help. The transport refuses a request that follows a redirect
-  from another scheme or host, before fetching a token. The default client
-  follows no redirects anyway; an injected client that follows them gets
-  same-origin redirects, signed. The SDK's `authorizeClient` path signed
-  cross-origin redirects too, so this is stricter than before.
+  so it can't help. The client's `CheckRedirect` refuses a redirect to
+  another scheme or host than the first request's, then defers to the
+  injected client's own policy (or net/http's default of 10 redirects).
+  It reads `via`, the history net/http itself keeps, so it holds even when
+  a custom transport's redirect response doesn't name its request. The
+  default client follows no redirects anyway; an injected client that
+  follows them gets same-origin redirects, signed. The SDK's
+  `authorizeClient` path signed cross-origin redirects too, so this is
+  stricter than before.
 - **The universe-domain check is `httptransport`'s**: credentials from a
   universe other than `googleapis.com` are refused before a token is
   fetched, as `google` already refuses them.
@@ -212,8 +230,9 @@ setup otherwise unchanged:
   `req.Context()`, which fixes the first bug, but it wraps the provider in
   its own cache, so a context-bounded wrapper given to it would sit
   *inside* that cache's mutex and a waiter still couldn't be cancelled, and
-  it would start caching providers that don't cache. It also adds an
-  OpenTelemetry transport, which the `anthropicvertex` path never had.
+  it would start caching providers that don't cache. It would also add the
+  credentials' quota project and an OpenTelemetry layer to injected
+  clients, which never had them here.
 - **A bounded wrapper on the `oauth2.TokenSource`.** `Token()` has no
   context to bound it by.
 - **Fixing `google`'s mutex wait in the same change.** It is a separate,
@@ -240,7 +259,13 @@ setup otherwise unchanged:
   - `TestProviderCachingLeftToCaller` (a rotating provider is asked per
     request), `TestTokenProviderPanic` (re-raised in the request without
     the value; an abandoned panic doesn't end the process),
-    `TestRedirectsKeepTheToken`, `TestQuotaProjectHeader`,
+    `TestRedirectsKeepTheToken`, `TestBareRedirectResponseRefused`,
+    `TestQuotaProjectHeader` (environment only; JSON not sent),
+    `TestAbandonedDomainLookupFetchesNoToken`,
+    `TestDefaultClientKeepsGoogleTransport` (an internal test on the client
+    itself: trace context propagated on the default client, not added to an
+    injected one; through `New` the Anthropic SDK's own telemetry would
+    propagate it either way),
     `TestTokenFetchErrorNotSent`, `TestUniverseDomainChecked` and
     `TestInjectedClientSettingsKept` (`CheckRedirect` kept).
   - `TestAuthCredentialsSignRequests` and `TestInjectedDefaultClientHonored`

@@ -141,9 +141,16 @@ func New(opts ...Option) (*anthropic.Client, error) {
 	//
 	// The context only builds the SDK's client, which is then replaced; no
 	// discovery or network call happens here (ADR-0035 removed WithContext).
+	hc, err := authClient(s.httpClient, s.creds)
+	if err != nil {
+		return nil, &llms.ProviderError{
+			Provider: providerName, Kind: llms.ErrorKindConfig,
+			Message: "building the Vertex HTTP client failed", Cause: err,
+		}
+	}
 	reqOpts := []option.RequestOption{
 		vertex.WithCredentials(context.Background(), s.location, s.project, sdkCredentials()),
-		option.WithHTTPClient(authClient(s.httpClient, s.creds)),
+		option.WithHTTPClient(hc),
 	}
 	if s.baseURL != "" {
 		reqOpts = append(reqOpts, option.WithBaseURL(s.baseURL))

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -649,12 +650,12 @@ func TestNonDefaultUniverseNeedsBaseURL(t *testing.T) {
 }
 
 // The injected client's Timeout still applies: the copy the package sends
-// through keeps it (buggrit f-abbcfc).
+// through keeps it (buggrit f-abbcfc). The error is net/http's own client
+// timeout, wherever the 50 ms ran out (no assumption that the request got
+// as far as the server).
 func TestInjectedClientTimeoutKept(t *testing.T) {
 	release := make(chan struct{})
-	var reached atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		reached.Add(1)
 		<-release
 	}))
 	t.Cleanup(srv.Close)
@@ -663,11 +664,8 @@ func TestInjectedClientTimeoutKept(t *testing.T) {
 	// completeWithin's watchdog fails the test, instead of hanging, if the
 	// Timeout was lost.
 	err := completeWithin(t, context.Background(), vertexClient(t, srv.URL, staticCreds(), hc))
-	var ne interface{ Timeout() bool }
-	if !errors.As(err, &ne) || !ne.Timeout() {
-		t.Fatalf("got %v, want the injected client's timeout", err)
-	}
-	if reached.Load() != 1 {
-		t.Fatal("the request did not reach the server")
+	var ue *url.Error
+	if !errors.As(err, &ue) || !ue.Timeout() || !strings.Contains(ue.Error(), "Client.Timeout exceeded") {
+		t.Fatalf("got %v, want net/http's client timeout in the chain", err)
 	}
 }

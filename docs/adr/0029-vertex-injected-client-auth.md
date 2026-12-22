@@ -195,7 +195,11 @@ setup otherwise unchanged:
 - **The credentials are used as given**: not copied, mutated or wrapped in
   a cache. A provider that returns a fresh token on each call (a rotating
   broker token, say) is still asked on each request, as before;
-  `credentials.DetectDefault`'s providers cache their own.
+  `credentials.DetectDefault`'s providers cache their own. One exception
+  to "as before": with `GOOGLE_API_GO_EXPERIMENTAL_ENABLE_NEW_AUTH_LIB=true`
+  and no injected client, the SDK's client went through Google's
+  `httptransport`, which wraps the provider in `auth.NewCachedTokenProvider`.
+  There an uncached provider was cached and is now asked per request.
 - **The token never follows a redirect to another origin.** The transport
   attaches the token to each request it sends, and net/http's stripping of
   `Authorization` on a cross-origin redirect happens before the transport,

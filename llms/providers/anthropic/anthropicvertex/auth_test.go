@@ -226,8 +226,8 @@ func TestTokenFetchErrorNotSent(t *testing.T) {
 	}
 }
 
-// The injected client's Timeout still applies, and its CheckRedirect is
-// kept: a redirect it refuses is not followed.
+// The injected client's CheckRedirect is kept: a redirect it refuses is not
+// followed.
 func TestInjectedClientSettingsKept(t *testing.T) {
 	var redirected atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -449,6 +449,27 @@ func TestRedirectsKeepTheToken(t *testing.T) {
 			t.Fatalf("the redirect target received %d requests, want none", n)
 		}
 	})
+	t.Run("default client, same origin", func(t *testing.T) {
+		// The origin check allows this redirect, so only the default
+		// client's own no-redirect policy stops it (buggrit f-1410f1).
+		var moved atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("moved") != "" {
+				moved.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, msgRespJSON)
+				return
+			}
+			http.Redirect(w, r, r.URL.Path+"?moved=1", http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(srv.Close)
+		if _, err := vertexClient(t, srv.URL, staticCreds(), nil).Complete(context.Background(), hi()); err == nil {
+			t.Fatal("the 307 was followed, or treated as success")
+		}
+		if n := moved.Load(); n != 0 {
+			t.Fatalf("the redirect was followed %d times, want none", n)
+		}
+	})
 	t.Run("injected client, cross-origin", func(t *testing.T) {
 		other, otherHits, _ := countingServer(t)
 		hc := &http.Client{Transport: http.DefaultTransport} // follows redirects
@@ -624,5 +645,29 @@ func TestNonDefaultUniverseNeedsBaseURL(t *testing.T) {
 		anthropicvertex.WithCredentials(staticCreds()),
 	); err != nil {
 		t.Fatalf("default universe without WithBaseURL: %v", err)
+	}
+}
+
+// The injected client's Timeout still applies: the copy the package sends
+// through keeps it (buggrit f-abbcfc).
+func TestInjectedClientTimeoutKept(t *testing.T) {
+	release := make(chan struct{})
+	var reached atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		reached.Add(1)
+		<-release
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) }) // runs before srv.Close
+	hc := &http.Client{Transport: http.DefaultTransport, Timeout: 50 * time.Millisecond}
+	// completeWithin's watchdog fails the test, instead of hanging, if the
+	// Timeout was lost.
+	err := completeWithin(t, context.Background(), vertexClient(t, srv.URL, staticCreds(), hc))
+	var ne interface{ Timeout() bool }
+	if !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("got %v, want the injected client's timeout", err)
+	}
+	if reached.Load() != 1 {
+		t.Fatal("the request did not reach the server")
 	}
 }

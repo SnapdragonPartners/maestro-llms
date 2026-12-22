@@ -1,6 +1,6 @@
 # 0027. Pre-v1 API cleanup: `openaicompat` package, one Google credential type, shared Google options
 
-- **Status:** Accepted
+- **Status:** Accepted; the `oauth2adapt` conversion in `anthropicvertex` was replaced by the [ADR-0029](0029-vertex-injected-client-auth.md) amendment of 2026-12-21 (#214): the package now uses the credentials directly. The single public credential type is unchanged.
 - **Date:** 2026-10-18
 
 ## Context

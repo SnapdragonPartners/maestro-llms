@@ -1,6 +1,6 @@
 # 0035. Provider naming: `openai.New` is chat, anthropicvertex takes `WithVertex`/`WithBaseURL`
 
-- **Status:** Accepted
+- **Status:** Accepted; decision 4's statement that token refreshes don't see the caller's context (`oauth2adapt` calls the `TokenProvider` with `context.Background()`) describes the code through v1.8.1. Since the [ADR-0029](0029-vertex-injected-client-auth.md) amendment of 2026-12-21 (#214), each token is fetched under the request's context. `WithContext` stays removed: `New` still makes no call a context could cancel.
 - **Date:** 2026-10-27
 
 ## Context

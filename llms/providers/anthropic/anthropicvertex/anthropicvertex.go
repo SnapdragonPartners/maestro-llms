@@ -124,11 +124,9 @@ func New(opts ...Option) (*anthropic.Client, error) {
 	case s.creds == nil:
 		return nil, cfgErr("missing Google credentials (this package does no ADC discovery)")
 	case s.creds.TokenProvider == nil:
-		// A Credentials with no TokenProvider converts to an oauth2
-		// Credentials whose token source cannot mint tokens, so every call
-		// would fail (or, with a nil TokenSource, Google's transport would
-		// fall back to ambient ADC, violating the app-supplied-credentials
-		// contract). Reject it up front.
+		// Credentials with no TokenProvider cannot mint tokens, so every
+		// call would fail. Reject them up front; nothing ever falls back to
+		// ambient ADC (the app-supplied-credentials contract).
 		return nil, cfgErr("Google credentials have no TokenProvider (refusing to fall back to ADC)")
 	}
 	// Order is load-bearing (ADR-0029 and its #214 amendment):

@@ -704,7 +704,12 @@ application's infrastructure concern, not this package's. See ADR-0009.
 
 Both Vertex entry points take the same credential type,
 `*cloud.google.com/go/auth.Credentials` (ADR-0027); `anthropicvertex`
-converts it internally. The Google chat and embeddings constructors share
+uses it directly, fetching each token under the request's context (ADR-0029,
+#214 amendment). On both, credentials must belong to the configured universe
+(`GOOGLE_CLOUD_UNIVERSE_DOMAIN`, default `googleapis.com`); on
+`anthropicvertex` a universe other than `googleapis.com` also needs
+`WithBaseURL`, because the regional Vertex endpoints are in `googleapis.com`.
+The Google chat and embeddings constructors share
 one functional-option type, and an option a constructor does not accept is
 a config error, never ignored. On Vertex, `WithCredentials` authenticates an
 injected `WithHTTPClient` on a copy; the application's client and

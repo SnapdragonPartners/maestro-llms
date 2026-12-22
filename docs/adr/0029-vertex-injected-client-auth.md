@@ -137,40 +137,67 @@ can be.
 setup otherwise unchanged:
 
 - **The package's client comes after `vertex.WithCredentials`** and
-  replaces the client the SDK built. It is a shallow copy of the caller's
-  client (or a new client), so the caller's client is never mutated, and
-  its `Timeout`, `Jar` and `CheckRedirect` are kept. Its transport is a
-  small auth transport over the caller's transport, or
-  `http.DefaultTransport`. The Vertex path and `anthropic_version`
-  middleware still apply, `WithBaseURL` is still applied last, and the
-  client passed is never the `http.DefaultClient` pointer.
-- **The auth transport fetches under `req.Context()` and stops waiting when
-  it ends.** The universe-domain check and the token fetch run in a
-  goroutine, and the transport returns the context's error as soon as the
-  context ends, whether the fetch or the cache's mutex is what is slow.
-  The fetch is abandoned, not cancelled: it ends when the fetch holding the
-  mutex does, and a token it gets is cached. Nothing has been sent, so
-  abandoning it can't duplicate a request, and the error is the context's
-  own (`DeadlineExceeded` → a retryable timeout `*ProviderError`,
-  `Canceled` as is, per `apierr.Classify`). A context already ended starts
-  no fetch.
-- **The credentials are a private shallow copy** with the token provider
-  wrapped in `auth.NewCachedTokenProvider` (a no-op for an already-cached
-  provider), as `httptransport` does. The caller's credentials are not
-  mutated.
+  replaces the client the SDK built. The Vertex path and
+  `anthropic_version` middleware still apply, `WithBaseURL` is still
+  applied last, and the client passed is never the `http.DefaultClient`
+  pointer. Its transport is a small auth transport over the base transport.
+  - **With an injected client** it is a shallow copy of that client, which
+    is never mutated and keeps its `Timeout`, `Jar` and `CheckRedirect`;
+    the base transport is the client's own, or `http.DefaultTransport`.
+  - **With none** it is what the SDK's client was: it follows no redirects
+    (`http.ErrUseLastResponse`) and sends `X-Goog-User-Project` from
+    `GOOGLE_CLOUD_QUOTA_PROJECT`, else the credentials JSON's
+    `quota_project_id` (google.golang.org/api's `GetQuotaProject`, which
+    the SDK's client used). An injected client gets no quota header, as
+    before (the SDK's `authorizeClient` added none; `google` adds one: the
+    difference predates this amendment and is left alone so that a bug fix
+    doesn't move billing).
+- **The token is fetched under `req.Context()`, and the request stops
+  waiting when it ends.** The universe-domain check and the token fetch run
+  in a goroutine, and the transport returns the context's error as soon as
+  the context ends, whether the fetch is slow or a lock it waits on is (the
+  auth library's token cache and its metadata-server universe-domain
+  lookup each hold a mutex across their fetch). The lookup is abandoned,
+  not cancelled. Nothing has been sent, so abandoning it can't duplicate a
+  request, and the error is the context's own (`DeadlineExceeded` → a
+  retryable timeout `*ProviderError`, `Canceled` as is, per
+  `apierr.Classify`). A context already ended starts no lookup.
+- **One lookup at a time per client, admitted on the request's context.**
+  A request waits for the client's lookup slot with `select` on its
+  context, so a request that gives up while a fetch stalls never calls the
+  credentials. Without the slot, expired requests would queue on the
+  cache's mutex, and after a *failed* fetch (which leaves the cache empty)
+  each would fetch again in turn, with its expired context, a backlog that
+  can keep a stalled source from recovering. The cost is that one client's
+  lookups don't run in parallel, which costs nothing for a caching provider,
+  whose lookups the cache already serializes.
+- **A panic in the credentials reaches the request's goroutine**, as it did
+  when the fetch ran there, so an application's recovery still sees it. It
+  is re-raised with a fixed description (the value's type and the stack),
+  never the value, which might hold credential material; `runtime.Goexit`
+  is reported the same way. A panic in a lookup the request abandoned is
+  recovered and dropped, and doesn't end the process. The pattern is
+  `mcpserver`'s `BoundedVerifier` (ADR-0055).
+- **The credentials are used as given**: not copied, mutated or wrapped in
+  a cache. A provider that returns a fresh token on each call (a rotating
+  broker token, say) is still asked on each request, as before;
+  `credentials.DetectDefault`'s providers cache their own.
+- **The token never follows a redirect to another origin.** The transport
+  attaches the token to each request it sends, and net/http's stripping of
+  `Authorization` on a cross-origin redirect happens before the transport,
+  so it can't help. The transport refuses a request that follows a redirect
+  from another scheme or host, before fetching a token. The default client
+  follows no redirects anyway; an injected client that follows them gets
+  same-origin redirects, signed. The SDK's `authorizeClient` path signed
+  cross-origin redirects too, so this is stricter than before.
 - **The universe-domain check is `httptransport`'s**: credentials from a
   universe other than `googleapis.com` are refused before a token is
-  fetched, as `google` already refuses them. It is new for
-  `anthropicvertex`, whose oauth2 token source carried no universe domain
-  to check. It runs inside the same goroutine because the metadata-server
-  lookup also holds a mutex across its fetch.
-- **Headers:** `Authorization`, set by `httptransport.SetAuthHeader`. That
-  function also sets `x-allowed-locations` when the app opts in to regional
-  access boundaries with `GOOGLE_AUTH_TRUST_BOUNDARY_ENABLED`, as `google`
-  does; the oauth2 path dropped the token metadata it needs. Neither old
-  path sent `X-Goog-User-Project`, so this one doesn't either (`google`
-  does; the difference predates this amendment and is left alone so that a
-  bug fix doesn't move billing).
+  fetched, as `google` already refuses them.
+- **Headers:** `Authorization`, set by `httptransport.SetAuthHeader`, and
+  the quota header above. `SetAuthHeader` also sets `x-allowed-locations`
+  when the app opts in to regional access boundaries with
+  `GOOGLE_AUTH_TRUST_BOUNDARY_ENABLED`, as on `google`; the oauth2 path
+  dropped the token metadata it needs.
 - **`vertex.WithCredentials` gets a placeholder `*google.Credentials`**
   whose token source fails closed (an "internal error" naming the SDK's
   client). It only lets the SDK install its middleware and base URL; if an
@@ -184,9 +211,9 @@ setup otherwise unchanged:
 - **`httptransport.NewClient`, as `google` uses it.** It fetches under
   `req.Context()`, which fixes the first bug, but it wraps the provider in
   its own cache, so a context-bounded wrapper given to it would sit
-  *inside* that cache's mutex and a waiter still couldn't be cancelled. It
-  also adds an OpenTelemetry transport and the quota header, which the
-  `anthropicvertex` path never had.
+  *inside* that cache's mutex and a waiter still couldn't be cancelled, and
+  it would start caching providers that don't cache. It also adds an
+  OpenTelemetry transport, which the `anthropicvertex` path never had.
 - **A bounded wrapper on the `oauth2.TokenSource`.** `Token()` has no
   context to bound it by.
 - **Fixing `google`'s mutex wait in the same change.** It is a separate,
@@ -198,16 +225,23 @@ setup otherwise unchanged:
 
 - An `anthropicvertex` request whose token fetch stalls ends with its
   context, and sends nothing.
-- A goroutine per request fetches the token; an abandoned one lives until
-  the fetch it waits behind ends.
-- Tests:
+- A goroutine per request runs the lookup; an abandoned one lives until
+  the fetch it is in ends, and holds the client's lookup slot until then.
+- Tests (`auth_test.go`; each fails with its safeguard removed):
   - `TestStalledTokenFetchHonorsContext`, with and without an injected
-    client: a provider that ignores its context and blocks; a deadline, a
-    cancellation while waiting behind the first fetch, and an ended context
-    (no fetch) all return promptly with nothing sent; the provider is given
-    the request's context; after the fetch finishes its token is cached and
-    used, fetched once. It fails on the old code.
-  - `TestTokenFetchErrorNotSent`, `TestUniverseDomainChecked` and
+    client, over a cached provider that ignores its context and blocks: a
+    deadline, a cancellation while waiting behind the first fetch, and an
+    ended context (no fetch) all return promptly with nothing sent; the
+    provider is given the request's context; after the fetch finishes its
+    token is cached and used, fetched once. It fails on the old code.
+  - `TestExpiredWaitersDoNotFetch`: four requests time out behind a stalled
+    fetch that then fails; the provider is called only by the stalled fetch
+    and the next live request.
+  - `TestProviderCachingLeftToCaller` (a rotating provider is asked per
+    request), `TestTokenProviderPanic` (re-raised in the request without
+    the value; an abandoned panic doesn't end the process),
+    `TestRedirectsKeepTheToken`, `TestQuotaProjectHeader`,
+    `TestTokenFetchErrorNotSent`, `TestUniverseDomainChecked` and
     `TestInjectedClientSettingsKept` (`CheckRedirect` kept).
   - `TestAuthCredentialsSignRequests` and `TestInjectedDefaultClientHonored`
     check the caller's credentials are not mutated.

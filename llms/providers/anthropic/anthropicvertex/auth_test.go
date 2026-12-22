@@ -3,9 +3,11 @@ package anthropicvertex_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -95,7 +97,9 @@ func completeWithin(t *testing.T, ctx context.Context, c *anthropic.Client) erro
 // #214: a stalled token fetch must not outlast the request's context, for a
 // deadline (a retryable timeout error) and for a cancellation (returned as
 // context.Canceled), with and without an injected client. Nothing is sent,
-// and once the fetch finishes its token is cached and used.
+// and once the fetch finishes its token is cached and used. The provider is
+// wrapped in the auth library's cache, as credentials.DetectDefault's are,
+// so the second request also waits behind the cache's lock.
 func TestStalledTokenFetchHonorsContext(t *testing.T) {
 	for _, injected := range []bool{false, true} {
 		name := "default client"
@@ -109,7 +113,9 @@ func TestStalledTokenFetchHonorsContext(t *testing.T) {
 			if injected {
 				hc = &http.Client{Transport: http.DefaultTransport}
 			}
-			c := vertexClient(t, srv.URL, auth.NewCredentials(&auth.CredentialsOptions{TokenProvider: tp}), hc)
+			c := vertexClient(t, srv.URL, auth.NewCredentials(&auth.CredentialsOptions{
+				TokenProvider: auth.NewCachedTokenProvider(tp, nil),
+			}), hc)
 
 			// A deadline: a retryable timeout, as any other deadline is.
 			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -236,5 +242,231 @@ func TestUniverseDomainChecked(t *testing.T) {
 		if !tc.ok && (err == nil || hits.Load() != 0) {
 			t.Fatalf("universe %q: got err %v and %d requests, want an error and none", tc.domain, err, hits.Load())
 		}
+	}
+}
+
+// failAfterRelease fails every fetch: the first after release is closed,
+// ignoring its context, the rest at once.
+type failAfterRelease struct {
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (f *failAfterRelease) Token(context.Context) (*auth.Token, error) {
+	f.calls.Add(1)
+	<-f.release
+	return nil, errTokenFetch
+}
+
+// Requests that gave up while a fetch stalled must not each fetch again once
+// it fails. A failed fetch leaves the auth library's cache empty, so without
+// the client's lookup slot every expired waiter would call the provider in
+// turn (Codex round 1).
+func TestExpiredWaitersDoNotFetch(t *testing.T) {
+	srv, hits, _ := countingServer(t)
+	tp := &failAfterRelease{release: make(chan struct{})}
+	c := vertexClient(t, srv.URL, auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider: auth.NewCachedTokenProvider(tp, nil),
+	}), nil)
+	for range 4 {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		if err := completeWithin(t, ctx, c); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v, want a deadline", err)
+		}
+		cancel()
+	}
+	close(tp.release)
+	// This request takes its turn after the stalled lookup ends, so the
+	// count below includes everything the expired requests started.
+	if err := completeWithin(t, context.Background(), c); !errors.Is(err, errTokenFetch) {
+		t.Fatalf("got %v, want the fetch error", err)
+	}
+	if n := tp.calls.Load(); n != 2 {
+		t.Fatalf("provider called %d times, want 2 (the stalled fetch and the last request)", n)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("server received %d requests, want none", n)
+	}
+}
+
+// rotatingToken returns a new token on every call, with no expiry.
+type rotatingToken struct{ n atomic.Int32 }
+
+func (r *rotatingToken) Token(context.Context) (*auth.Token, error) {
+	return &auth.Token{Value: fmt.Sprintf("rot-%d", r.n.Add(1))}, nil
+}
+
+// The package doesn't cache tokens a provider chooses not to cache: a
+// rotating provider is asked on every request (Codex round 1).
+func TestProviderCachingLeftToCaller(t *testing.T) {
+	srv, _, lastAuth := countingServer(t)
+	tp := &rotatingToken{}
+	c := vertexClient(t, srv.URL, auth.NewCredentials(&auth.CredentialsOptions{TokenProvider: tp}), nil)
+	for i := 1; i <= 2; i++ {
+		if _, err := c.Complete(context.Background(), hi()); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		if got, want := lastAuth.Load(), fmt.Sprintf("Bearer rot-%d", i); got != want {
+			t.Fatalf("request %d: Authorization = %v, want %s", i, got, want)
+		}
+	}
+}
+
+// panicToken panics with a value holding a secret, after block (if any) is
+// closed; once panicked it returns a token.
+type panicToken struct {
+	block    chan struct{}
+	panicked atomic.Bool
+}
+
+func (p *panicToken) Token(context.Context) (*auth.Token, error) {
+	if p.panicked.CompareAndSwap(false, true) {
+		if p.block != nil {
+			<-p.block
+		}
+		panic("secret-credential-material")
+	}
+	return &auth.Token{Value: "after-panic"}, nil
+}
+
+// A provider's panic reaches the request's goroutine, as it did before the
+// lookup had its own, without the panic value; a panic in a lookup the
+// request abandoned doesn't take the process down (Codex round 1).
+func TestTokenProviderPanic(t *testing.T) {
+	t.Run("waiting request", func(t *testing.T) {
+		srv, hits, _ := countingServer(t)
+		c := vertexClient(t, srv.URL, auth.NewCredentials(&auth.CredentialsOptions{TokenProvider: &panicToken{}}), nil)
+		var got any
+		func() {
+			defer func() { got = recover() }()
+			_, _ = c.Complete(context.Background(), hi())
+		}()
+		msg, ok := got.(string)
+		if !ok || !strings.Contains(msg, "the Google credentials panicked with a string") {
+			t.Fatalf("recovered %v, want the package's panic description", got)
+		}
+		if strings.Contains(msg, "secret-credential-material") {
+			t.Fatal("the panic value reached the caller")
+		}
+		if n := hits.Load(); n != 0 {
+			t.Fatalf("server received %d requests, want none", n)
+		}
+	})
+	t.Run("abandoned lookup", func(t *testing.T) {
+		srv, _, lastAuth := countingServer(t)
+		tp := &panicToken{block: make(chan struct{})}
+		c := vertexClient(t, srv.URL, auth.NewCredentials(&auth.CredentialsOptions{TokenProvider: tp}), nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		if err := completeWithin(t, ctx, c); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v, want a deadline", err)
+		}
+		close(tp.block)
+		// Takes its turn after the abandoned lookup has panicked.
+		if err := completeWithin(t, context.Background(), c); err != nil {
+			t.Fatalf("after the abandoned panic: %v", err)
+		}
+		if got := lastAuth.Load(); got != "Bearer after-panic" {
+			t.Fatalf("Authorization = %v", got)
+		}
+	})
+}
+
+// redirector answers every request with a 307 to target.
+func redirector(t *testing.T, target string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// The token never reaches another origin through a redirect: the default
+// client follows no redirects, as the SDK's didn't, and on an injected
+// client that follows them the transport refuses a cross-origin one. A
+// same-origin redirect on an injected client is followed and signed
+// (Codex round 1, P0).
+func TestRedirectsKeepTheToken(t *testing.T) {
+	t.Run("default client", func(t *testing.T) {
+		other, otherHits, _ := countingServer(t)
+		c := vertexClient(t, redirector(t, other.URL).URL, staticCreds(), nil)
+		if _, err := c.Complete(context.Background(), hi()); err == nil {
+			t.Fatal("a 307 was treated as success")
+		}
+		if n := otherHits.Load(); n != 0 {
+			t.Fatalf("the redirect target received %d requests, want none", n)
+		}
+	})
+	t.Run("injected client, cross-origin", func(t *testing.T) {
+		other, otherHits, _ := countingServer(t)
+		hc := &http.Client{Transport: http.DefaultTransport} // follows redirects
+		c := vertexClient(t, redirector(t, other.URL).URL, staticCreds(), hc)
+		_, err := c.Complete(context.Background(), hi())
+		if err == nil || !strings.Contains(err.Error(), "redirect to another origin") {
+			t.Fatalf("got %v, want the cross-origin refusal", err)
+		}
+		if n := otherHits.Load(); n != 0 {
+			t.Fatalf("the redirect target received %d requests, want none", n)
+		}
+	})
+	t.Run("injected client, same origin", func(t *testing.T) {
+		var gotAuth atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("moved") == "" {
+				http.Redirect(w, r, r.URL.Path+"?moved=1", http.StatusTemporaryRedirect)
+				return
+			}
+			gotAuth.Store(r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, msgRespJSON)
+		}))
+		t.Cleanup(srv.Close)
+		c := vertexClient(t, srv.URL, staticCreds(), &http.Client{Transport: http.DefaultTransport})
+		if _, err := c.Complete(context.Background(), hi()); err != nil {
+			t.Fatalf("Complete: %v", err)
+		}
+		if got := gotAuth.Load(); got != "Bearer test-token" {
+			t.Fatalf("Authorization after the redirect = %v", got)
+		}
+	})
+}
+
+// The default client sends the quota project the SDK's client sent:
+// GOOGLE_CLOUD_QUOTA_PROJECT, else the credentials JSON's quota_project_id.
+// An injected client gets none, as before (Codex round 1).
+func TestQuotaProjectHeader(t *testing.T) {
+	credsJSON := []byte(`{"type":"authorized_user","quota_project_id":"json-quota"}`)
+	for _, tc := range []struct {
+		name, env, want string
+		json            []byte
+		injected        bool
+	}{
+		{name: "none", want: ""},
+		{name: "from JSON", json: credsJSON, want: "json-quota"},
+		{name: "env wins", env: "env-quota", json: credsJSON, want: "env-quota"},
+		{name: "injected client", env: "env-quota", json: credsJSON, injected: true, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_CLOUD_QUOTA_PROJECT", tc.env)
+			var got atomic.Value
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got.Store(r.Header.Get("X-Goog-User-Project"))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, msgRespJSON)
+			}))
+			t.Cleanup(srv.Close)
+			var hc *http.Client
+			if tc.injected {
+				hc = &http.Client{Transport: http.DefaultTransport}
+			}
+			creds := auth.NewCredentials(&auth.CredentialsOptions{TokenProvider: staticToken{}, JSON: tc.json})
+			if _, err := vertexClient(t, srv.URL, creds, hc).Complete(context.Background(), hi()); err != nil {
+				t.Fatalf("Complete: %v", err)
+			}
+			if g := got.Load(); g != tc.want {
+				t.Fatalf("X-Goog-User-Project = %q, want %q", g, tc.want)
+			}
+		})
 	}
 }

@@ -223,24 +223,33 @@ type staticDomain string
 
 func (d staticDomain) GetProperty(context.Context) (string, error) { return string(d), nil }
 
-// Credentials from another universe are refused before a token is fetched
-// or anything is sent, as httptransport refuses them; the default universe
-// is accepted.
+// Credentials from another universe than the configured one
+// (GOOGLE_CLOUD_UNIVERSE_DOMAIN, default googleapis.com) are refused before
+// a token is fetched or anything is sent, as Google's transports refuse
+// them (Codex round 3: the configured universe, not only the default).
 func TestUniverseDomainChecked(t *testing.T) {
 	for _, tc := range []struct {
-		domain string
-		ok     bool
-	}{{"googleapis.com", true}, {"", true}, {"example-universe.test", false}} {
+		configured, domain string
+		ok                 bool
+	}{
+		{"", "googleapis.com", true},
+		{"", "", true},
+		{"", "example-universe.test", false},
+		{"example-universe.test", "googleapis.com", false},
+		{"example-universe.test", "", false},
+		{"example-universe.test", "example-universe.test", true},
+	} {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.configured)
 		srv, hits, _ := countingServer(t)
 		creds := auth.NewCredentials(&auth.CredentialsOptions{
 			TokenProvider: staticToken{}, UniverseDomainProvider: staticDomain(tc.domain),
 		})
 		_, err := vertexClient(t, srv.URL, creds, nil).Complete(context.Background(), hi())
 		if tc.ok && err != nil {
-			t.Fatalf("universe %q: %v", tc.domain, err)
+			t.Fatalf("configured %q, credentials %q: %v", tc.configured, tc.domain, err)
 		}
 		if !tc.ok && (err == nil || hits.Load() != 0) {
-			t.Fatalf("universe %q: got err %v and %d requests, want an error and none", tc.domain, err, hits.Load())
+			t.Fatalf("configured %q, credentials %q: got err %v and %d requests, want an error and none", tc.configured, tc.domain, err, hits.Load())
 		}
 	}
 }

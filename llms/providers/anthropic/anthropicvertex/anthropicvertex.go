@@ -85,7 +85,8 @@ func WithModel(m string) Option { return func(s *settings) { s.model = m } }
 // (ADR-0027; e.g. from credentials.DetectDefault). Required: the package does
 // no ADC discovery. They authenticate every request, including those sent
 // through a WithHTTPClient client (ADR-0029); each token is fetched under
-// the request's context. They must belong to the googleapis.com universe.
+// the request's context. They must belong to the configured universe
+// (GOOGLE_CLOUD_UNIVERSE_DOMAIN, default googleapis.com).
 // The caller's value is not mutated.
 func WithCredentials(c *auth.Credentials) Option { return func(s *settings) { s.creds = c } }
 

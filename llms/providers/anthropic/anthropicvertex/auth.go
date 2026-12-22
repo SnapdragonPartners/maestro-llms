@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime/debug"
+	"strings"
 
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/httptransport"
@@ -34,7 +36,7 @@ import (
 // the quota project header the SDK's client sent, which with a token source
 // came only from GOOGLE_CLOUD_QUOTA_PROJECT.
 func authClient(c *http.Client, creds *auth.Credentials) (*http.Client, error) {
-	t := &authTransport{creds: creds, slot: make(chan struct{}, 1)}
+	t := &authTransport{creds: creds, slot: make(chan struct{}, 1), universe: configuredUniverse()}
 	var out http.Client
 	if c != nil {
 		out = *c
@@ -58,6 +60,29 @@ func authClient(c *http.Client, creds *auth.Credentials) (*http.Client, error) {
 	return &out, nil
 }
 
+// sameOriginURL reports whether a and b have the same scheme, host name
+// (case-insensitive, a trailing dot ignored) and effective port (the
+// scheme's default when none is given).
+func sameOriginURL(a, b *url.URL) bool {
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	host := func(u *url.URL) string { return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".") }
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			return "443"
+		case "http":
+			return "80"
+		}
+		return ""
+	}
+	return host(a) == host(b) && port(a) == port(b)
+}
+
 // errCrossOriginRedirect refuses a redirect to another origin: the
 // transport attaches the token to every request it sends, so net/http's
 // own stripping of Authorization on such a redirect can't protect it.
@@ -69,7 +94,7 @@ var errCrossOriginRedirect = errors.New("anthropicvertex: refusing to follow a r
 // net/http keeps whatever the transport returns.
 func sameOrigin(next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
-		if len(via) > 0 && (via[0].URL.Scheme != req.URL.Scheme || via[0].URL.Host != req.URL.Host) {
+		if len(via) > 0 && !sameOriginURL(via[0].URL, req.URL) {
 			return errCrossOriginRedirect
 		}
 		if next != nil {
@@ -82,12 +107,20 @@ func sameOrigin(next func(*http.Request, []*http.Request) error) func(*http.Requ
 	}
 }
 
-// universeDomain is the only universe the Vertex endpoints serve: the
-// default one, which httptransport also requires when none is configured.
-const universeDomain = "googleapis.com"
+// configuredUniverse is the universe the client is configured for, read as
+// Google's clients read it: GOOGLE_CLOUD_UNIVERSE_DOMAIN, else the default
+// googleapis.com (google.golang.org/api's DialSettings.GetUniverseDomain).
+// Credentials from another universe are refused, as Google's
+// authenticated transports refuse them.
+func configuredUniverse() string {
+	if ud := os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"); ud != "" {
+		return ud
+	}
+	return "googleapis.com"
+}
 
 // authTransport attaches a bearer token fetched under the request's context,
-// after checking the credentials belong to the googleapis.com universe, as
+// after checking the credentials belong to the configured universe, as
 // httptransport's own auth transport does.
 type authTransport struct {
 	base  http.RoundTripper
@@ -95,8 +128,9 @@ type authTransport struct {
 	// slot admits one credential lookup at a time; a request waits for it
 	// on its context, so a request whose context has ended never calls the
 	// credentials (see lookup).
-	slot  chan struct{}
-	quota string
+	slot     chan struct{}
+	quota    string
+	universe string
 }
 
 func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -196,8 +230,8 @@ func (t *authTransport) resolve(ctx context.Context) lookupResult {
 	if err != nil {
 		return lookupResult{err: err}
 	}
-	if ud != universeDomain {
-		return lookupResult{err: fmt.Errorf("anthropicvertex: the credentials' universe domain is %q; Vertex AI here needs %q", ud, universeDomain)}
+	if ud != t.universe {
+		return lookupResult{err: fmt.Errorf("anthropicvertex: the credentials' universe domain %q does not match the configured universe domain %q (GOOGLE_CLOUD_UNIVERSE_DOMAIN, default googleapis.com)", ud, t.universe)}
 	}
 	if err = ctx.Err(); err != nil {
 		return lookupResult{err: err}

@@ -2,9 +2,11 @@ package anthropicvertex
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -67,6 +69,52 @@ func TestDefaultClientKeepsGoogleTransport(t *testing.T) {
 		}
 		if has := strings.Contains(g, "0af7651916cd43dd8448eb211c80319c"); has != tc.wantTrace {
 			t.Fatalf("%s: traceparent %q, want propagated=%v", tc.name, g, tc.wantTrace)
+		}
+	}
+}
+
+// Redirect origins compare scheme, host name (case-insensitive, trailing dot
+// ignored) and effective port, so a same-origin redirect written another
+// way is allowed and any real change is refused (Codex round 3).
+func TestSameOriginURL(t *testing.T) {
+	for _, tc := range []struct {
+		from, to string
+		same     bool
+	}{
+		{"https://proxy.example/a", "https://proxy.example/b", true},
+		{"https://proxy.example:443/a", "https://proxy.example/b", true},
+		{"https://PROXY.example/a", "https://proxy.example/b", true},
+		{"https://proxy.example./a", "https://proxy.example/b", true},
+		{"http://proxy.example:80/a", "http://proxy.example/b", true},
+		{"HTTPS://proxy.example/a", "https://proxy.example/b", true},
+		{"https://[::1]:443/a", "https://[::1]/b", true},
+		{"https://proxy.example/a", "http://proxy.example/b", false},
+		{"https://proxy.example/a", "https://other.example/b", false},
+		{"https://proxy.example/a", "https://proxy.example:8443/b", false},
+		{"http://proxy.example/a", "http://proxy.example:443/b", false},
+		{"https://proxy.example/a", "https://proxy.example.evil/b", false},
+	} {
+		from, err := url.Parse(tc.from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		to, err := url.Parse(tc.to)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sameOriginURL(from, to); got != tc.same {
+			t.Errorf("%s -> %s: same = %v, want %v", tc.from, tc.to, got, tc.same)
+		}
+		// Through the redirect policy: a same-origin redirect reaches the
+		// caller's policy, a cross-origin one is refused before it.
+		var called bool
+		policy := sameOrigin(func(*http.Request, []*http.Request) error { called = true; return nil })
+		err = policy(&http.Request{URL: to}, []*http.Request{{URL: from}})
+		if tc.same && (err != nil || !called) {
+			t.Errorf("%s -> %s: policy err %v, caller's policy called %v", tc.from, tc.to, err, called)
+		}
+		if !tc.same && (!errors.Is(err, errCrossOriginRedirect) || called) {
+			t.Errorf("%s -> %s: policy err %v, caller's policy called %v; want the refusal first", tc.from, tc.to, err, called)
 		}
 	}
 }

@@ -200,7 +200,9 @@ setup otherwise unchanged:
   attaches the token to each request it sends, and net/http's stripping of
   `Authorization` on a cross-origin redirect happens before the transport,
   so it can't help. The client's `CheckRedirect` refuses a redirect to
-  another scheme or host than the first request's, then defers to the
+  another origin than the first request's (scheme, host name compared
+  case-insensitively with a trailing dot ignored, and effective port, the
+  scheme's default when none is written), then defers to the
   injected client's own policy (or net/http's default of 10 redirects).
   It reads `via`, the history net/http itself keeps, so it holds even when
   a custom transport's redirect response doesn't name its request. The
@@ -208,9 +210,13 @@ setup otherwise unchanged:
   follows them gets same-origin redirects, signed. The SDK's
   `authorizeClient` path signed cross-origin redirects too, so this is
   stricter than before.
-- **The universe-domain check is `httptransport`'s**: credentials from a
-  universe other than `googleapis.com` are refused before a token is
-  fetched, as `google` already refuses them.
+- **The universe-domain check is Google's**: credentials from another
+  universe than the configured one are refused before a token is fetched.
+  The configured universe is read as Google's clients read it:
+  `GOOGLE_CLOUD_UNIVERSE_DOMAIN`, else `googleapis.com`. The SDK's default
+  client refused a mismatch the same way (at least with Google's new auth
+  library enabled), and `google` refuses it; built without authentication,
+  Google's client no longer checks, so the auth transport does.
 - **Headers:** `Authorization`, set by `httptransport.SetAuthHeader`, and
   the quota header above. `SetAuthHeader` also sets `x-allowed-locations`
   when the app opts in to regional access boundaries with
@@ -261,12 +267,14 @@ setup otherwise unchanged:
     the value; an abandoned panic doesn't end the process),
     `TestRedirectsKeepTheToken`, `TestBareRedirectResponseRefused`,
     `TestQuotaProjectHeader` (environment only; JSON not sent),
-    `TestAbandonedDomainLookupFetchesNoToken`,
+    `TestAbandonedDomainLookupFetchesNoToken`, `TestSameOriginURL`
+    (normalized origins, through the redirect policy),
+    `TestUniverseDomainChecked` (configured and default universe),
     `TestDefaultClientKeepsGoogleTransport` (an internal test on the client
     itself: trace context propagated on the default client, not added to an
     injected one; through `New` the Anthropic SDK's own telemetry would
     propagate it either way),
-    `TestTokenFetchErrorNotSent`, `TestUniverseDomainChecked` and
+    `TestTokenFetchErrorNotSent` and
     `TestInjectedClientSettingsKept` (`CheckRedirect` kept).
   - `TestAuthCredentialsSignRequests` and `TestInjectedDefaultClientHonored`
     check the caller's credentials are not mutated.

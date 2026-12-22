@@ -20,13 +20,17 @@
 // names match the google package's Vertex options (WithVertex, WithBaseURL;
 // ADR-0035).
 //
-// Precedence (ADR-0029, amending ADR-0009): vertex.WithCredentials installs
-// the Vertex request middleware (path rewrite to the rawPredict shape +
-// anthropic_version injection), its own oauth2 HTTP client and the regional
-// base URL. The caller's PSC client is applied BEFORE it, so the SDK wraps
-// that client's transport with the credentials (on a shallow copy; the
-// caller's client is not mutated); the caller's base URL is applied AFTER
-// it, so it wins over the regional URL. So:
+// Precedence (ADR-0029, amending ADR-0009, and its #214 amendment):
+// vertex.WithCredentials installs the Vertex request middleware (path
+// rewrite to the rawPredict shape + anthropic_version injection) and the
+// regional base URL. The package's own client is applied AFTER it and
+// replaces the SDK's: a shallow copy of the caller's PSC client (the
+// caller's client is not mutated), or a new client, whose transport attaches
+// the WithCredentials token over the caller's transport. The token is
+// fetched under each request's context, so a stalled fetch ends with the
+// request's deadline or cancellation; the SDK's own client fetched it
+// without one. The caller's base URL is applied last, so it wins over the
+// regional URL. So:
 //
 //   - the Vertex path/version middleware ALWAYS applies;
 //   - WithCredentials ALWAYS authenticates, with or without a PSC client;
@@ -41,7 +45,6 @@ import (
 	"net/http"
 
 	"cloud.google.com/go/auth"
-	"cloud.google.com/go/auth/oauth2adapt"
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/anthropics/anthropic-sdk-go/vertex"
 
@@ -80,9 +83,13 @@ func WithModel(m string) Option { return func(s *settings) { s.model = m } }
 // WithCredentials supplies the Google credentials, as the
 // cloud.google.com/go/auth type that google.WithCredentials also takes
 // (ADR-0027; e.g. from credentials.DetectDefault). Required: the package does
-// no ADC discovery. The adapter converts them for the Anthropic Vertex SDK
-// and uses them to install the official Vertex middleware. They also
-// authenticate requests sent through a WithHTTPClient client (ADR-0029).
+// no ADC discovery. They authenticate every request, including those sent
+// through a WithHTTPClient client (ADR-0029); each token is fetched under
+// the request's context. They must belong to the configured universe
+// (GOOGLE_CLOUD_UNIVERSE_DOMAIN, default googleapis.com); a universe other
+// than googleapis.com also needs WithBaseURL, because the regional Vertex
+// endpoints are in googleapis.com.
+// The caller's value is not mutated.
 func WithCredentials(c *auth.Credentials) Option { return func(s *settings) { s.creds = c } }
 
 // WithBaseURL overrides the base URL (Private Service Connect endpoint,
@@ -91,9 +98,9 @@ func WithCredentials(c *auth.Credentials) Option { return func(s *settings) { s.
 func WithBaseURL(u string) Option { return func(s *settings) { s.baseURL = u } }
 
 // WithHTTPClient injects the network client for PSC (dialer, custom CA,
-// proxy, observability). It needs no Google auth of its own: the SDK wraps a
-// shallow copy of it with WithCredentials (ADR-0029). The caller's client is
-// not mutated.
+// proxy, observability). It needs no Google auth of its own: the package
+// adds WithCredentials' token to a shallow copy of it (ADR-0029), keeping
+// its Timeout, Jar and CheckRedirect. The caller's client is not mutated.
 func WithHTTPClient(c *http.Client) Option { return func(s *settings) { s.httpClient = c } }
 
 func cfgErr(msg string) error {
@@ -117,34 +124,46 @@ func New(opts ...Option) (*anthropic.Client, error) {
 	case s.creds == nil:
 		return nil, cfgErr("missing Google credentials (this package does no ADC discovery)")
 	case s.creds.TokenProvider == nil:
-		// A Credentials with no TokenProvider converts to an oauth2
-		// Credentials whose token source cannot mint tokens, so every call
-		// would fail (or, with a nil TokenSource, Google's transport would
-		// fall back to ambient ADC, violating the app-supplied-credentials
-		// contract). Reject it up front.
+		// Credentials with no TokenProvider cannot mint tokens, so every
+		// call would fail. Reject them up front; nothing ever falls back to
+		// ambient ADC (the app-supplied-credentials contract).
 		return nil, cfgErr("Google credentials have no TokenProvider (refusing to fall back to ADC)")
 	}
-	// The Anthropic Vertex SDK takes the older golang.org/x/oauth2 type; the
-	// conversion is internal so the public API names one credential type.
-	creds := oauth2adapt.Oauth2CredentialsFromAuthCredentials(s.creds)
-
-	// Order is load-bearing (ADR-0029): the caller's PSC client BEFORE the
-	// Vertex option, which wraps it with the credentials (the SDK's
-	// documented behavior; passed after, it would replace the authenticated
-	// client and drop auth). The PSC base URL AFTER it, so it wins over the
-	// regional URL. The Vertex middleware applies either way.
-	// The client is passed as a shallow copy because the SDK treats the
-	// pointer http.DefaultClient as "no client" and would substitute its
-	// own, silently dropping an app's PSC transport set on DefaultClient.
-	var reqOpts []option.RequestOption
-	if s.httpClient != nil {
-		hc := *s.httpClient
-		reqOpts = append(reqOpts, option.WithHTTPClient(&hc))
+	// Order is load-bearing (ADR-0029 and its #214 amendment):
+	// vertex.WithCredentials installs the Vertex middleware (path rewrite +
+	// anthropic_version) and the regional base URL, and its own HTTP client.
+	// The package's client comes AFTER it and replaces that client: it is the
+	// caller's PSC client (a shallow copy, so the caller's is not mutated, and
+	// never the http.DefaultClient pointer, which the SDK treats as "no
+	// client"), or a new one, with a transport that attaches the caller's
+	// token fetched under each request's context. The SDK's client fetched
+	// tokens without it (#214). The base URL comes last, so a PSC URL wins
+	// over the regional one. The Vertex middleware applies either way.
+	//
+	// The context only builds the SDK's client, which is then replaced; no
+	// discovery or network call happens here (ADR-0035 removed WithContext).
+	// The regional endpoints vertex.WithCredentials picks are in Google's
+	// default universe. Credentials for another universe go only to an
+	// endpoint the app names (WithBaseURL); otherwise refuse before any
+	// token is fetched, as Google's clients refuse an endpoint outside the
+	// configured universe.
+	// The universe is read once, so the endpoint check and the credential
+	// check can't see different values.
+	universe := configuredUniverse()
+	if universe != defaultUniverse && s.baseURL == "" {
+		return nil, cfgErr("GOOGLE_CLOUD_UNIVERSE_DOMAIN is " + universe + ", but the Vertex regional endpoints are in " + defaultUniverse + "; set WithBaseURL to an endpoint in that universe")
 	}
-	// The context only builds the SDK's HTTP client from the converted token
-	// source; no discovery or network call happens here, so a caller context
-	// would have nothing to cancel (ADR-0035 removed WithContext).
-	reqOpts = append(reqOpts, vertex.WithCredentials(context.Background(), s.location, s.project, creds))
+	hc, err := authClient(s.httpClient, s.creds, universe)
+	if err != nil {
+		return nil, &llms.ProviderError{
+			Provider: providerName, Kind: llms.ErrorKindConfig,
+			Message: "building the Vertex HTTP client failed", Cause: err,
+		}
+	}
+	reqOpts := []option.RequestOption{
+		vertex.WithCredentials(context.Background(), s.location, s.project, sdkCredentials()),
+		option.WithHTTPClient(hc),
+	}
 	if s.baseURL != "" {
 		reqOpts = append(reqOpts, option.WithBaseURL(s.baseURL))
 	}

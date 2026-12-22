@@ -73,9 +73,10 @@ func TestDefaultClientKeepsGoogleTransport(t *testing.T) {
 	}
 }
 
-// Redirect origins compare scheme, host name (case-insensitive, trailing dot
-// ignored) and effective port, so a same-origin redirect written another
-// way is allowed and any real change is refused (Codex round 3).
+// Redirect origins compare scheme, host name and effective port, so a
+// same-origin redirect written another way is allowed (Codex round 3), and
+// anything not certainly the same host is refused (Codex round 4: Unicode
+// case folding, trailing dots, alternative IP spellings).
 func TestSameOriginURL(t *testing.T) {
 	for _, tc := range []struct {
 		from, to string
@@ -84,7 +85,13 @@ func TestSameOriginURL(t *testing.T) {
 		{"https://proxy.example/a", "https://proxy.example/b", true},
 		{"https://proxy.example:443/a", "https://proxy.example/b", true},
 		{"https://PROXY.example/a", "https://proxy.example/b", true},
-		{"https://proxy.example./a", "https://proxy.example/b", true},
+		{"https://proxy.example./a", "https://proxy.example/b", false},
+		{"https://api.example/a", "https://ap\u0130.example/b", false},
+		{"https://\u00c4pi.example/a", "https://\u00e4pi.example/b", false},
+		{"https://\u00e4pi.example/a", "https://\u00e4pi.example/b", true},
+		{"https://127.0.0.1/a", "https://127.1/b", false},
+		{"https://proxy.example:0443/a", "https://proxy.example/b", false},
+		{"https://[::A]/a", "https://[::a]/b", true},
 		{"http://proxy.example:80/a", "http://proxy.example/b", true},
 		{"HTTPS://proxy.example/a", "https://proxy.example/b", true},
 		{"https://[::1]:443/a", "https://[::1]/b", true},

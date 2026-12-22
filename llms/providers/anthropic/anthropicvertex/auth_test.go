@@ -20,23 +20,56 @@ import (
 	"github.com/SnapdragonPartners/maestro-llms/llms/providers/anthropic/anthropicvertex"
 )
 
+// entry signals, once, that a fake credential call has started, so a test
+// can end a request's context only after its lookup certainly reached the
+// credentials, instead of hoping a short timeout is long enough.
+type entry struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func newEntry() *entry { return &entry{ch: make(chan struct{})} }
+
+func (e *entry) enter() { e.once.Do(func() { close(e.ch) }) }
+
+// cancelOnEntry returns a context cancelled as soon as e signals. If e
+// never signals, a watchdog cancels it after 5 s and fails the test.
+func cancelOnEntry(t *testing.T, e *entry) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() {
+		select {
+		case <-e.ch:
+		case <-time.After(5 * time.Second):
+			t.Errorf("the credentials were never called")
+		}
+		cancel()
+	}()
+	return ctx
+}
+
 // stalledToken is a token provider whose fetch blocks until release is
 // closed and, like the fetch #214 hit, ignores its context while it does.
 // It records the contexts it was given.
 type stalledToken struct {
 	release chan struct{}
+	entered *entry
 	calls   atomic.Int32
 	mu      sync.Mutex
 	ctxs    []context.Context
 }
 
-func newStalledToken() *stalledToken { return &stalledToken{release: make(chan struct{})} }
+func newStalledToken() *stalledToken {
+	return &stalledToken{release: make(chan struct{}), entered: newEntry()}
+}
 
 func (s *stalledToken) Token(ctx context.Context) (*auth.Token, error) {
 	s.calls.Add(1)
 	s.mu.Lock()
 	s.ctxs = append(s.ctxs, ctx)
 	s.mu.Unlock()
+	s.entered.enter()
 	<-s.release
 	return &auth.Token{Value: "late-token", Expiry: time.Now().Add(time.Hour)}, nil
 }
@@ -117,21 +150,21 @@ func TestStalledTokenFetchHonorsContext(t *testing.T) {
 				TokenProvider: auth.NewCachedTokenProvider(tp, nil),
 			}), hc)
 
-			// A deadline: a retryable timeout, as any other deadline is.
+			// A cancellation while the fetch stalls: the request returns at
+			// once, though the provider ignores its context.
+			if err := completeWithin(t, cancelOnEntry(t, tp.entered), c); !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancel: got %v, want context.Canceled", err)
+			}
+
+			// A deadline while a second request waits behind that fetch,
+			// which still holds the lookup slot and the cache's lock: a
+			// retryable timeout, as any other deadline is.
 			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 			defer cancel()
 			err := completeWithin(t, ctx, c)
 			var pe *llms.ProviderError
 			if !errors.As(err, &pe) || pe.Kind != llms.ErrorKindTimeout || !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("deadline: got %v, want a timeout *ProviderError wrapping context.DeadlineExceeded", err)
-			}
-
-			// A cancellation while a second request waits behind the first
-			// fetch, which still holds the cache's lock.
-			ctx2, cancel2 := context.WithCancel(context.Background())
-			time.AfterFunc(50*time.Millisecond, cancel2)
-			if err := completeWithin(t, ctx2, c); !errors.Is(err, context.Canceled) {
-				t.Fatalf("cancel: got %v, want context.Canceled", err)
 			}
 
 			// An already-ended context doesn't start a fetch.
@@ -151,10 +184,10 @@ func TestStalledTokenFetchHonorsContext(t *testing.T) {
 			// The provider was given the request's context, so a fetch that
 			// honors it (as the metadata-server fetch does) stops with it.
 			tp.mu.Lock()
-			first := tp.ctxs[0]
+			ctxs := tp.ctxs
 			tp.mu.Unlock()
-			if _, ok := first.Deadline(); !ok {
-				t.Fatal("the token fetch was not given the request's context (it had no deadline)")
+			if len(ctxs) != 1 || ctxs[0].Err() == nil {
+				t.Fatalf("token fetch contexts %v: want one, the cancelled request's", ctxs)
 			}
 
 			// The abandoned fetch finishes; its token is cached and used.
@@ -258,11 +291,13 @@ func TestUniverseDomainChecked(t *testing.T) {
 // ignoring its context, the rest at once.
 type failAfterRelease struct {
 	release chan struct{}
+	entered *entry
 	calls   atomic.Int32
 }
 
 func (f *failAfterRelease) Token(context.Context) (*auth.Token, error) {
 	f.calls.Add(1)
+	f.entered.enter()
 	<-f.release
 	return nil, errTokenFetch
 }
@@ -273,11 +308,16 @@ func (f *failAfterRelease) Token(context.Context) (*auth.Token, error) {
 // turn (Codex round 1).
 func TestExpiredWaitersDoNotFetch(t *testing.T) {
 	srv, hits, _ := countingServer(t)
-	tp := &failAfterRelease{release: make(chan struct{})}
+	tp := &failAfterRelease{release: make(chan struct{}), entered: newEntry()}
 	c := vertexClient(t, srv.URL, auth.NewCredentials(&auth.CredentialsOptions{
 		TokenProvider: auth.NewCachedTokenProvider(tp, nil),
 	}), nil)
-	for range 4 {
+	// The first request certainly starts the stalled fetch; the next three
+	// time out waiting behind it.
+	if err := completeWithin(t, cancelOnEntry(t, tp.entered), c); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+	for range 3 {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 		if err := completeWithin(t, ctx, c); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("got %v, want a deadline", err)
@@ -325,11 +365,15 @@ func TestProviderCachingLeftToCaller(t *testing.T) {
 // closed; once panicked it returns a token.
 type panicToken struct {
 	block    chan struct{}
+	entered  *entry
 	panicked atomic.Bool
 }
 
 func (p *panicToken) Token(context.Context) (*auth.Token, error) {
 	if p.panicked.CompareAndSwap(false, true) {
+		if p.entered != nil {
+			p.entered.enter()
+		}
 		if p.block != nil {
 			<-p.block
 		}
@@ -363,12 +407,10 @@ func TestTokenProviderPanic(t *testing.T) {
 	})
 	t.Run("abandoned lookup", func(t *testing.T) {
 		srv, _, lastAuth := countingServer(t)
-		tp := &panicToken{block: make(chan struct{})}
+		tp := &panicToken{block: make(chan struct{}), entered: newEntry()}
 		c := vertexClient(t, srv.URL, auth.NewCredentials(&auth.CredentialsOptions{TokenProvider: tp}), nil)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-		defer cancel()
-		if err := completeWithin(t, ctx, c); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("got %v, want a deadline", err)
+		if err := completeWithin(t, cancelOnEntry(t, tp.entered), c); !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want context.Canceled", err)
 		}
 		close(tp.block)
 		// Takes its turn after the abandoned lookup has panicked.
@@ -482,9 +524,13 @@ func TestQuotaProjectHeader(t *testing.T) {
 
 // blockingDomain is a universe-domain lookup that blocks until release is
 // closed, ignoring its context, then answers googleapis.com.
-type blockingDomain struct{ release chan struct{} }
+type blockingDomain struct {
+	release chan struct{}
+	entered *entry
+}
 
 func (b blockingDomain) GetProperty(context.Context) (string, error) {
+	b.entered.enter()
 	<-b.release
 	return "googleapis.com", nil
 }
@@ -501,15 +547,13 @@ func (c *countingToken) Token(context.Context) (*auth.Token, error) {
 // fetch a token with its ended context (Codex round 2).
 func TestAbandonedDomainLookupFetchesNoToken(t *testing.T) {
 	srv, _, _ := countingServer(t)
-	dom := blockingDomain{release: make(chan struct{})}
+	dom := blockingDomain{release: make(chan struct{}), entered: newEntry()}
 	tp := &countingToken{}
 	c := vertexClient(t, srv.URL, auth.NewCredentials(&auth.CredentialsOptions{
 		TokenProvider: tp, UniverseDomainProvider: dom,
 	}), nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	if err := completeWithin(t, ctx, c); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("got %v, want a deadline", err)
+	if err := completeWithin(t, cancelOnEntry(t, dom.entered), c); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
 	}
 	close(dom.release)
 	// Takes its turn after the abandoned lookup ends.
@@ -549,5 +593,36 @@ func TestBareRedirectResponseRefused(t *testing.T) {
 	}
 	if n := otherHits.Load(); n != 0 {
 		t.Fatalf("the redirect target received %d requests, want none", n)
+	}
+}
+
+// A universe other than googleapis.com needs WithBaseURL: the regional
+// Vertex endpoints are in googleapis.com, so New refuses before any token is
+// fetched (Codex round 4). With WithBaseURL the credentials' universe is
+// checked against it per request (TestUniverseDomainChecked).
+func TestNonDefaultUniverseNeedsBaseURL(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "example-universe.test")
+	tp := &countingToken{}
+	_, err := anthropicvertex.New(
+		anthropicvertex.WithVertex("proj-1", "us-central1"),
+		anthropicvertex.WithModel("claude-x"),
+		anthropicvertex.WithCredentials(auth.NewCredentials(&auth.CredentialsOptions{
+			TokenProvider: tp, UniverseDomainProvider: staticDomain("example-universe.test"),
+		})),
+	)
+	var pe *llms.ProviderError
+	if !errors.As(err, &pe) || pe.Kind != llms.ErrorKindConfig {
+		t.Fatalf("got %v, want a config *ProviderError", err)
+	}
+	if n := tp.calls.Load(); n != 0 {
+		t.Fatalf("token fetched %d times, want none", n)
+	}
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	if _, err := anthropicvertex.New(
+		anthropicvertex.WithVertex("proj-1", "us-central1"),
+		anthropicvertex.WithModel("claude-x"),
+		anthropicvertex.WithCredentials(staticCreds()),
+	); err != nil {
+		t.Fatalf("default universe without WithBaseURL: %v", err)
 	}
 }

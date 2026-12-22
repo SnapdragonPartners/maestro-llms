@@ -86,7 +86,9 @@ func WithModel(m string) Option { return func(s *settings) { s.model = m } }
 // no ADC discovery. They authenticate every request, including those sent
 // through a WithHTTPClient client (ADR-0029); each token is fetched under
 // the request's context. They must belong to the configured universe
-// (GOOGLE_CLOUD_UNIVERSE_DOMAIN, default googleapis.com).
+// (GOOGLE_CLOUD_UNIVERSE_DOMAIN, default googleapis.com); a universe other
+// than googleapis.com also needs WithBaseURL, because the regional Vertex
+// endpoints are in googleapis.com.
 // The caller's value is not mutated.
 func WithCredentials(c *auth.Credentials) Option { return func(s *settings) { s.creds = c } }
 
@@ -142,6 +144,14 @@ func New(opts ...Option) (*anthropic.Client, error) {
 	//
 	// The context only builds the SDK's client, which is then replaced; no
 	// discovery or network call happens here (ADR-0035 removed WithContext).
+	// The regional endpoints vertex.WithCredentials picks are in Google's
+	// default universe. Credentials for another universe go only to an
+	// endpoint the app names (WithBaseURL); otherwise refuse before any
+	// token is fetched, as Google's clients refuse an endpoint outside the
+	// configured universe.
+	if u := configuredUniverse(); u != defaultUniverse && s.baseURL == "" {
+		return nil, cfgErr("GOOGLE_CLOUD_UNIVERSE_DOMAIN is " + u + ", but the Vertex regional endpoints are in " + defaultUniverse + "; set WithBaseURL to an endpoint in that universe")
+	}
 	hc, err := authClient(s.httpClient, s.creds)
 	if err != nil {
 		return nil, &llms.ProviderError{

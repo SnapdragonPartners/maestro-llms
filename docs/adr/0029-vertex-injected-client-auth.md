@@ -199,10 +199,16 @@ setup otherwise unchanged:
 - **The token never follows a redirect to another origin.** The transport
   attaches the token to each request it sends, and net/http's stripping of
   `Authorization` on a cross-origin redirect happens before the transport,
-  so it can't help. The client's `CheckRedirect` refuses a redirect to
-  another origin than the first request's (scheme, host name compared
-  case-insensitively with a trailing dot ignored, and effective port, the
-  scheme's default when none is written), then defers to the
+  so it can't help. The client's `CheckRedirect` refuses a redirect unless
+  it is certainly to the first request's origin, erring toward "different"
+  because "same" lets the token through: the same scheme; the same
+  effective port (the scheme's default when none is written, otherwise as
+  written, so `0443` and `443` differ); and the same host name, byte for
+  byte or, when both are pure ASCII, ignoring ASCII case. A non-ASCII name
+  is compared only byte for byte, since Unicode case folding can equate
+  names that IDNA maps to different hosts; a trailing dot is significant
+  (an absolute name and one resolved through a search domain can differ);
+  IP addresses are compared as written. It then defers to the
   injected client's own policy (or net/http's default of 10 redirects).
   It reads `via`, the history net/http itself keeps, so it holds even when
   a custom transport's redirect response doesn't name its request. The
@@ -210,13 +216,22 @@ setup otherwise unchanged:
   follows them gets same-origin redirects, signed. The SDK's
   `authorizeClient` path signed cross-origin redirects too, so this is
   stricter than before.
-- **The universe-domain check is Google's**: credentials from another
-  universe than the configured one are refused before a token is fetched.
-  The configured universe is read as Google's clients read it:
-  `GOOGLE_CLOUD_UNIVERSE_DOMAIN`, else `googleapis.com`. The SDK's default
-  client refused a mismatch the same way (at least with Google's new auth
-  library enabled), and `google` refuses it; built without authentication,
-  Google's client no longer checks, so the auth transport does.
+- **The universe checks are Google's.** The configured universe is read as
+  Google's clients read it: `GOOGLE_CLOUD_UNIVERSE_DOMAIN`, else
+  `googleapis.com`.
+  - Credentials from another universe than the configured one are refused
+    per request, before a token is fetched. The SDK's default client
+    refused a mismatch the same way (at least with Google's new auth
+    library enabled), and `google` refuses it; built without
+    authentication, Google's client no longer checks, so the auth
+    transport does.
+  - A configured universe other than `googleapis.com` needs `WithBaseURL`:
+    the regional endpoints `vertex.WithCredentials` picks are in
+    `googleapis.com`, so without an endpoint the app names, `New` returns a
+    config error and no token is ever fetched. Google's clients refuse an
+    endpoint outside the configured universe the same way. With
+    `WithBaseURL` the endpoint is the app's (a PSC endpoint in that
+    universe).
 - **Headers:** `Authorization`, set by `httptransport.SetAuthHeader`, and
   the quota header above. `SetAuthHeader` also sets `x-allowed-locations`
   when the app opts in to regional access boundaries with
@@ -252,11 +267,15 @@ setup otherwise unchanged:
   context, and sends nothing.
 - A goroutine per request runs the lookup; an abandoned one lives until
   the fetch it is in ends, and holds the client's lookup slot until then.
-- Tests (`auth_test.go`; each fails with its safeguard removed):
+- Tests (`auth_test.go`; each fails with its safeguard removed). Tests of
+  an abandoned lookup end the request's context only once the fake
+  credentials signal they were called, with a watchdog, rather than
+  relying on a short timeout:
   - `TestStalledTokenFetchHonorsContext`, with and without an injected
     client, over a cached provider that ignores its context and blocks: a
-    deadline, a cancellation while waiting behind the first fetch, and an
-    ended context (no fetch) all return promptly with nothing sent; the
+    cancellation once the fetch has started, a deadline while waiting
+    behind it, and an ended context (no fetch) all return promptly with
+    nothing sent; the
     provider is given the request's context; after the fetch finishes its
     token is cached and used, fetched once. It fails on the old code.
   - `TestExpiredWaitersDoNotFetch`: four requests time out behind a stalled
@@ -270,6 +289,7 @@ setup otherwise unchanged:
     `TestAbandonedDomainLookupFetchesNoToken`, `TestSameOriginURL`
     (normalized origins, through the redirect policy),
     `TestUniverseDomainChecked` (configured and default universe),
+    `TestNonDefaultUniverseNeedsBaseURL`,
     `TestDefaultClientKeepsGoogleTransport` (an internal test on the client
     itself: trace context propagated on the default client, not added to an
     injected one; through `New` the Anthropic SDK's own telemetry would

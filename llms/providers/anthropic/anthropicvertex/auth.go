@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"unicode/utf8"
 
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/httptransport"
@@ -60,14 +61,23 @@ func authClient(c *http.Client, creds *auth.Credentials) (*http.Client, error) {
 	return &out, nil
 }
 
-// sameOriginURL reports whether a and b have the same scheme, host name
-// (case-insensitive, a trailing dot ignored) and effective port (the
-// scheme's default when none is given).
+// sameOriginURL reports whether a and b are certainly the same origin: the
+// same scheme, host name and effective port (the scheme's default when none
+// is written). It errs toward "different", because "same" lets the token
+// through:
+//
+//   - host names match if they are equal byte for byte, or both pure ASCII
+//     and equal ignoring ASCII case. A non-ASCII name is compared only byte
+//     for byte, because Unicode case folding can equate names that IDNA
+//     maps to different hosts;
+//   - a trailing dot is significant ("proxy.example." is absolute,
+//     "proxy.example" may resolve through a search domain);
+//   - IP addresses are compared as written (127.1 and 127.0.0.1 differ);
+//   - ports are compared as written once defaulted (0443 and 443 differ).
 func sameOriginURL(a, b *url.URL) bool {
 	if !strings.EqualFold(a.Scheme, b.Scheme) {
 		return false
 	}
-	host := func(u *url.URL) string { return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".") }
 	port := func(u *url.URL) string {
 		if p := u.Port(); p != "" {
 			return p
@@ -80,7 +90,23 @@ func sameOriginURL(a, b *url.URL) bool {
 		}
 		return ""
 	}
-	return host(a) == host(b) && port(a) == port(b)
+	return sameHost(a.Hostname(), b.Hostname()) && port(a) == port(b)
+}
+
+func sameHost(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return isASCII(a) && isASCII(b) && strings.EqualFold(a, b)
+}
+
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 // errCrossOriginRedirect refuses a redirect to another origin: the
@@ -116,8 +142,12 @@ func configuredUniverse() string {
 	if ud := os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"); ud != "" {
 		return ud
 	}
-	return "googleapis.com"
+	return defaultUniverse
 }
+
+// defaultUniverse is Google's default universe, the only one the regional
+// Vertex endpoints vertex.WithCredentials picks belong to.
+const defaultUniverse = "googleapis.com"
 
 // authTransport attaches a bearer token fetched under the request's context,
 // after checking the credentials belong to the configured universe, as
